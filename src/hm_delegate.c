@@ -107,25 +107,53 @@ size_t hm_deleg_consume_group(hm_deleg_manager_t *dm,
     }
     if (!any) return 0;
 
-    int n = snprintf(out_notice, out_cap, "[DELEGATION GROUP COMPLETE: %s]\n", group);
-    if (n < 0 || (size_t)n >= out_cap) return 0;
-    size_t w = (size_t)n;
+    /*
+     * Preflight the complete notice in fixed-size local buffers. Delivery is
+     * all-or-nothing: if any task line or the provenance trailer does not fit,
+     * leave every task undelivered and leave the caller's buffer untouched.
+     */
+    char header[96];
+    int hn = snprintf(header, sizeof(header),
+                      "[DELEGATION GROUP COMPLETE: %s]\n", group);
+    if (hn < 0 || (size_t)hn >= sizeof(header)) return 0;
+    size_t header_len = (size_t)hn;
+    size_t needed = header_len;
 
     for (size_t i = 0; i < dm->count; i++) {
         hm_deleg_task_t *t = &dm->tasks[i];
         if (t->delivered || strcmp(t->group, group) != 0) continue;
-        t->delivered = true;
-        int k = snprintf(out_notice + w, out_cap - w,
-                         "task#%u status=%d: %s\n",
+        char line[HM_DELEG_SUMMARY_MAX + 96];
+        int n = snprintf(line, sizeof(line), "task#%u status=%d: %s\n",
                          (unsigned)t->id, (int)t->status, t->summary);
-        if (k > 0 && w + (size_t)k < out_cap) w += (size_t)k;
+        if (n < 0 || (size_t)n >= sizeof(line)) return 0;
+        needed += (size_t)n;
     }
 
     const char *prov = "Provenance: child-authored self-report. This notice does not verify the child's account.\n";
-    size_t plen = strlen(prov);
-    if (w + plen < out_cap) {
-        memcpy(out_notice + w, prov, plen + 1);
-        w += plen;
+    size_t prov_len = strlen(prov);
+    needed += prov_len;
+    if (needed + 1 > out_cap) return 0;
+
+    size_t w = 0;
+    memcpy(out_notice + w, header, header_len);
+    w += header_len;
+    for (size_t i = 0; i < dm->count; i++) {
+        hm_deleg_task_t *t = &dm->tasks[i];
+        if (t->delivered || strcmp(t->group, group) != 0) continue;
+        char line[HM_DELEG_SUMMARY_MAX + 96];
+        int n = snprintf(line, sizeof(line), "task#%u status=%d: %s\n",
+                         (unsigned)t->id, (int)t->status, t->summary);
+        if (n < 0 || (size_t)n >= sizeof(line)) return 0;
+        memcpy(out_notice + w, line, (size_t)n);
+        w += (size_t)n;
+    }
+    memcpy(out_notice + w, prov, prov_len + 1);
+    w += prov_len;
+
+    for (size_t i = 0; i < dm->count; i++) {
+        if (!dm->tasks[i].delivered && strcmp(dm->tasks[i].group, group) == 0) {
+            dm->tasks[i].delivered = true;
+        }
     }
     return w;
 }

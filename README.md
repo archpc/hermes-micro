@@ -35,21 +35,25 @@ The core runtime assumes no POSIX processes, no virtual memory, no conventional 
 - **Dolphin vs Physical Wii Hardware:** Dolphin HLEs `/dev/net/ip/top` over host loopback sockets (sub-ms RTT) and approximates 750CL timing via JIT. Physical Wii hardware over BCM4318 802.11g Wi-Fi will add real network RTT (~40-150 ms per round trip) and physical bus/cache latency.
 - **File Store Atomicity:** `hm_store_file.c` uses `fopen("ab")` + `fflush` + `fclose` with per-line length and 64-bit FNV-1a integrity framing so truncated trailing writes are detected and skipped on replay; it does not assume POSIX `fsync`/atomic directory rename on FAT32 SD.
 
-## Cross-Platform Parity & Measured Resource Consumption
+## Cross-Platform Assertion Repetition & Measured Resource Consumption
 
-### Phase 0 (25 Deterministic Offline Checks)
+### Phase 0 (46 Deterministic Offline Checks)
 
-| Platform | Result | Parity Digest (FNV-1a 64) | Time | Peak Heap | Leaked | Binary Footprint |
-|---|---|---|---:|---:|---:|---|
-| Host (macOS arm64) | `25 / 25` | `0xe11792bb9de5e173` | `138 µs` | `48,573 B` | `0 B` | `__TEXT 32,768 B` |
-| Wii Broadway (IOS58, Dolphin) | `25 / 25` | `0xe11792bb9de5e173` | `572 µs` | `48,513 B` | `0 B` | `.dol 360,992 B` (ELF `540,600 B` incl. `libogc`/`libfat`/`newlib`) |
+| Platform | Result | Assertion Repetition Digest (FNV-1a 64) | Time | Peak Heap | Leaked | Binary Footprint |
+|---|---|---|---|---:|---:|---|
+| Host (macOS arm64) | `46 / 46` | `0xdb830c01256b0777` | `58 µs` | `48,573 B` | `0 B` | `__TEXT 49,152 B` |
+| Wii Broadway (IOS58, Dolphin) | `46 / 46` | `0xdb830c01256b0777` | `814 µs` | `48,513 B` | `0 B` | `.dol 364,704 B` (ELF section sum `.text 285,754 + .data 78,650 + .bss 179,936 = 544,340 B` incl. `libogc`/`libfat`/`newlib`) |
 
 ### Phase 1A (TLS 1.2 + SNI + Chunked SSE + Bad-Hostname/CA Rejection + Cross-Boot SD Recovery)
 
 | Platform | Run 1 (TLS/SSE/SD) | Run 2 (Cross-Boot Recovery) | TLS Handshake | Peak Heap (incl. mbedTLS) | Static ELF Footprint |
 |---|---|---|---|---:|---|
-| Host (macOS arm64) | `7 / 7` (`0x2ef05dac2001b47d`) | `5 / 5` (`0x3d243249fe41cb45`) | `7.62 ms` | `102,961 B` | `__TEXT 212,992 B` |
+| Host (macOS arm64) | `7 / 7` (`0x2ef05dac2001b47d`) | `5 / 5` (`0x3d243249fe41cb45`) | `8.31 ms` | `102,969 B` | `__TEXT 212,992 B` |
 | Wii Broadway (IOS58, Dolphin) | `7 / 7` (`0x2ef05dac2001b47d`) | `5 / 5` (`0x3d243249fe41cb45`) | `548.69 ms` | `99,541 B` | `.dol 552,032 B` (`.text 426,738 + .data 125,558 + .bss 180,032 = 732,328 B`) |
+
+Assertion-repetition digest: FNV-1a over check names and pass/fail tags only. It does not hash outputs, prove invariant coverage, or make bundled predicates independent. Matching host/Wii values mean the same suite produced the same outcomes on both platforms. Timings are single-run samples and vary with host/JIT load.
+
+Phase 1A host was rerun after the Phase 0 fixes and passes `7 / 7` + `5 / 5` with unchanged digests. The Wii Phase 1A row is the surviving earlier receipt; that binary was not rebuilt in this change.
 
 Total Wii working memory (static + ~128 KiB `libogc` stack + ~97 KiB peak heap) is **~940 KiB** (~11.5% of the provisional 8 MiB target).
 

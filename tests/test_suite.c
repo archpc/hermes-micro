@@ -32,6 +32,8 @@ typedef struct mock_env {
     size_t     rec_count;
     int        fail_append_on_call; /* 1-based; 0 = never fail */
     int        append_calls;
+    int        fail_alloc_on_call;  /* 1-based; 0 = never fail */
+    int        alloc_calls;
 
     const char *sse_scripts[4];
     size_t      sse_script_idx;
@@ -47,6 +49,8 @@ static uint64_t m_now_us(void *ctx) {
 }
 static void *m_alloc(void *ctx, size_t sz) {
     mock_env_t *e = (mock_env_t *)ctx;
+    e->alloc_calls++;
+    if (e->fail_alloc_on_call > 0 && e->alloc_calls == e->fail_alloc_on_call) return NULL;
     return e->alloc_fn(e->plat_ctx, sz);
 }
 static void m_free(void *ctx, void *p) {
@@ -356,6 +360,158 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
                           hm_compaction_should_trigger(&cp, 46080),
                      "t6_compaction_trigger_boundary");
         mix_u64(out, (uint64_t)thr);
+    }
+
+    /* ---- Test 7: staged append is atomic under allocation failure ---- */
+    {
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_transcript_t t;
+        hm_transcript_init(&t, "sess7a");
+
+        env.fail_alloc_on_call = 1; /* content allocation */
+        int rc = hm_store_append_msg(&t, &hal, HM_ROLE_USER,
+                                     "hello", NULL, NULL, NULL, 0);
+        hm_mem_stats_t ms;
+        env.mem_stats_fn(env.plat_ctx, &ms);
+        record_check(out, rc != 0, "t7_content_alloc_failure_aborts");
+        record_check(out, env.rec_count == 0,
+                     "t7_content_alloc_failure_no_durable_record");
+        record_check(out, t.count == 0 && t.next_seq == 1,
+                     "t7_content_alloc_failure_no_memory_mutation");
+        record_check(out, ms.current_bytes == 0,
+                     "t7_content_alloc_failure_no_leak");
+        hm_transcript_free(&t, &hal);
+    }
+
+    {
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_transcript_t t;
+        hm_transcript_init(&t, "sess7b");
+        hm_sse_tool_call_t tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.active = true;
+        tc.index = 0;
+        snprintf(tc.id, sizeof(tc.id), "call7");
+        snprintf(tc.name, sizeof(tc.name), "echo");
+        snprintf(tc.arguments, sizeof(tc.arguments), "{}");
+        tc.args_len = 2;
+
+        env.fail_alloc_on_call = 2; /* tool_calls allocation */
+        int rc = hm_store_append_msg(&t, &hal, HM_ROLE_ASSISTANT,
+                                     "", NULL, NULL, &tc, 1);
+        hm_mem_stats_t ms;
+        env.mem_stats_fn(env.plat_ctx, &ms);
+        record_check(out, rc != 0, "t7_tool_alloc_failure_aborts");
+        record_check(out, env.rec_count == 0,
+                     "t7_tool_alloc_failure_no_durable_record");
+        record_check(out, t.count == 0 && t.next_seq == 1,
+                     "t7_tool_alloc_failure_no_memory_mutation");
+        record_check(out, ms.current_bytes == 0,
+                     "t7_tool_alloc_failure_no_leak");
+        hm_transcript_free(&t, &hal);
+    }
+
+    {
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_transcript_t t;
+        hm_transcript_init(&t, "sess7c");
+
+        env.fail_append_on_call = 1;
+        int rc = hm_store_append_msg(&t, &hal, HM_ROLE_USER,
+                                     "hello", NULL, NULL, NULL, 0);
+        hm_mem_stats_t ms;
+        env.mem_stats_fn(env.plat_ctx, &ms);
+        record_check(out, rc != 0, "t7_store_failure_aborts");
+        record_check(out, env.rec_count == 0 && t.count == 0 && t.next_seq == 1,
+                     "t7_store_failure_no_mutation");
+        record_check(out, ms.current_bytes == 0, "t7_store_failure_no_leak");
+        hm_transcript_free(&t, &hal);
+    }
+
+    {
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_transcript_t t;
+        hm_transcript_init(&t, "sess7d");
+        hm_sse_tool_call_t tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.active = true;
+        tc.index = 0;
+        snprintf(tc.id, sizeof(tc.id), "call7_ok");
+        snprintf(tc.name, sizeof(tc.name), "echo");
+        snprintf(tc.arguments, sizeof(tc.arguments), "{}");
+        tc.args_len = 2;
+
+        int rc = hm_store_append_msg(&t, &hal, HM_ROLE_ASSISTANT,
+                                     "", NULL, NULL, &tc, 1);
+        record_check(out, rc == 0 && t.count == 1 && t.next_seq == 2,
+                     "t7_staged_append_success");
+        record_check(out, t.msgs[0].tool_call_count == 1 &&
+                          strcmp(t.msgs[0].tool_calls[0].id, "call7_ok") == 0,
+                     "t7_staged_tool_call_intact");
+        hm_transcript_free(&t, &hal);
+        hm_mem_stats_t ms;
+        env.mem_stats_fn(env.plat_ctx, &ms);
+        record_check(out, ms.current_bytes == 0, "t7_staged_success_no_leak");
+    }
+
+    /* ---- Test 8: delegation delivery is all-or-nothing ---- */
+    {
+        hm_deleg_manager_t dm;
+        hm_deleg_init(&dm, 0);
+        uint32_t id1 = hm_deleg_spawn(&dm, "grpC", HM_DELEG_AUTO);
+        uint32_t id2 = hm_deleg_spawn(&dm, "grpC", HM_DELEG_AUTO);
+        hm_deleg_complete(&dm, id1, HM_DSTAT_COMPLETED, "part 1");
+        hm_deleg_complete(&dm, id2, HM_DSTAT_COMPLETED, "part 2");
+
+        hm_deleg_manager_t probe = dm;
+        char full[1024];
+        size_t full_len = hm_deleg_consume_group(&probe, "grpC", full,
+                                                 sizeof(full));
+        record_check(out, full_len > 0, "t8_group_ready_for_probe");
+
+        char small[1024];
+        memset(small, 0x5A, sizeof(small));
+        size_t short_len = hm_deleg_consume_group(&dm, "grpC", small,
+                                                  full_len ? full_len - 1 : 0);
+        record_check(out, short_len == 0, "t8_short_buffer_refused");
+        record_check(out, !dm.tasks[0].delivered && !dm.tasks[1].delivered,
+                     "t8_short_buffer_no_delivery");
+        record_check(out, small[0] == 0x5A, "t8_short_buffer_untouched");
+
+        char notice[1024];
+        size_t nb = hm_deleg_consume_group(&dm, "grpC", notice, sizeof(notice));
+        record_check(out, nb == full_len, "t8_retry_delivers_complete_notice");
+        record_check(out, strstr(notice, "part 1") != NULL &&
+                          strstr(notice, "part 2") != NULL &&
+                          strstr(notice, "Provenance:") != NULL,
+                     "t8_complete_notice_and_provenance");
+        record_check(out, hm_deleg_consume_group(&dm, "grpC", notice,
+                                                 sizeof(notice)) == 0,
+                     "t8_no_double_delivery");
     }
 
     out->elapsed_us = now_us(plat_ctx) - t0;

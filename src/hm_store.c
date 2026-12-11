@@ -121,7 +121,8 @@ int hm_store_append_msg(hm_transcript_t *t,
                         const char *tool_name,
                         const hm_sse_tool_call_t *tool_calls,
                         size_t tool_call_count) {
-    if (!t || !hal || !hal->store_append || !hal->alloc) return -1;
+    if (!t || !hal || !hal->store_append || !hal->alloc || !hal->free) return -1;
+    if (tool_call_count > 0 && !tool_calls) return -1;
 
     char uid[48];
     snprintf(uid, sizeof(uid), "%.32s-%u", t->session_id, (unsigned)t->next_seq);
@@ -132,9 +133,49 @@ int hm_store_append_msg(hm_transcript_t *t,
                                        tool_calls, tool_call_count);
     if (rec_len < 0) return -1;
 
+    /*
+     * Stage all fallible allocations before the durable commit. Once the
+     * store accepts the record, linking it into the transcript cannot fail.
+     * Copy caller-owned strings now as well: the caller may point into a
+     * transcript slot that ensure_slot() evicts after the commit.
+     */
+    const char *c = content ? content : "";
+    size_t clen = strlen(c);
+    char staged_tool_call_id[HM_TOOL_ID_MAX];
+    char staged_tool_name[HM_TOOL_NAME_MAX];
+    copy_str(staged_tool_call_id, sizeof(staged_tool_call_id), tool_call_id);
+    copy_str(staged_tool_name, sizeof(staged_tool_name), tool_name);
+
+    size_t active_tcs = 0;
+    for (size_t i = 0; i < tool_call_count && i < HM_MAX_TOOL_CALLS; i++) {
+        if (tool_calls[i].active) active_tcs++;
+    }
+
+    char *staged_content = (char *)hal->alloc(hal->ctx, clen + 1);
+    if (!staged_content) return -1;
+    memcpy(staged_content, c, clen + 1);
+
+    hm_sse_tool_call_t *staged_tool_calls = NULL;
+    if (active_tcs > 0) {
+        staged_tool_calls = (hm_sse_tool_call_t *)hal->alloc(
+            hal->ctx, active_tcs * sizeof(hm_sse_tool_call_t));
+        if (!staged_tool_calls) {
+            hal->free(hal->ctx, staged_content);
+            return -1;
+        }
+        size_t tc_out = 0;
+        for (size_t i = 0; i < tool_call_count && i < HM_MAX_TOOL_CALLS; i++) {
+            if (!tool_calls[i].active) continue;
+            staged_tool_calls[tc_out++] = tool_calls[i];
+        }
+    }
+
     /* DURABILITY INVARIANT: commit to store BEFORE mutating in-memory transcript */
-    int rc = hal->store_append(hal->ctx, t->session_id, uid, HM_REC_MESSAGE, rec, (size_t)rec_len);
+    int rc = hal->store_append(hal->ctx, t->session_id, uid, HM_REC_MESSAGE,
+                               rec, (size_t)rec_len);
     if (rc != 0) {
+        hal->free(hal->ctx, staged_content);
+        if (staged_tool_calls) hal->free(hal->ctx, staged_tool_calls);
         return rc;
     }
 
@@ -143,30 +184,12 @@ int hm_store_append_msg(hm_transcript_t *t,
     memset(m, 0, sizeof(*m));
     m->role = role;
     copy_str(m->uid, sizeof(m->uid), uid);
-    copy_str(m->tool_call_id, sizeof(m->tool_call_id), tool_call_id);
-    copy_str(m->tool_name, sizeof(m->tool_name), tool_name);
-
-    const char *c = content ? content : "";
-    size_t clen = strlen(c);
-    m->content = (char *)hal->alloc(hal->ctx, clen + 1);
-    if (!m->content) return -1;
-    memcpy(m->content, c, clen + 1);
+    copy_str(m->tool_call_id, sizeof(m->tool_call_id), staged_tool_call_id);
+    copy_str(m->tool_name, sizeof(m->tool_name), staged_tool_name);
+    m->content = staged_content;
     m->content_len = clen;
-
-    size_t active_tcs = 0;
-    for (size_t i = 0; i < tool_call_count && i < HM_MAX_TOOL_CALLS; i++) {
-        if (tool_calls[i].active) active_tcs++;
-    }
-    if (active_tcs > 0) {
-        m->tool_calls = (hm_sse_tool_call_t *)hal->alloc(hal->ctx, active_tcs * sizeof(hm_sse_tool_call_t));
-        if (!m->tool_calls) return -1;
-        size_t tc_out = 0;
-        for (size_t i = 0; i < tool_call_count && i < HM_MAX_TOOL_CALLS; i++) {
-            if (!tool_calls[i].active) continue;
-            m->tool_calls[tc_out++] = tool_calls[i];
-        }
-        m->tool_call_count = tc_out;
-    }
+    m->tool_calls = staged_tool_calls;
+    m->tool_call_count = active_tcs;
 
     t->count++;
     t->next_seq++;
