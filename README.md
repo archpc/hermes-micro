@@ -104,8 +104,15 @@ make entropy-host-build && ./build/hm_entropy_host build/entropy_run
 make entropy-wii-build && make entropy-dolphin
 ```
 
-Pinned build container (source-built, local):
-`devkitppc-void@sha256:535c7a4402ac22978a136e12e6d38d751a8a6abe4dafacf73478db7a0ebcdd32`
+Pinned build container (source-built, local), two digest levels:
+
+- Local image id / OCI **index** digest: `sha256:535c7a4402ac22978a136e12e6d38d751a8a6abe4dafacf73478db7a0ebcdd32`
+  (375-byte `application/vnd.oci.image.index.v1+json`; what `container image inspect` reports as `id`).
+- Linux/arm64 **manifest** digest: `sha256:16e8a4c1410b066224033664317c1363c0ab23f26a2d5835929c319501477a05`
+  (1,051-byte `application/vnd.oci.image.manifest.v1+json`; the digest cited by the toolchain artifact README).
+
+Both objects are present in the exported OCI archive and in the local image `provenance/final-image.json`; they are different levels of the same image, not a drift. The artifact README cites the manifest digest; `devkitppc-void:baseline` resolves to the index digest.
+
 - Void Linux glibc arm64 image built from upstream devkitPro sources: `powerpc-eabi-gcc 16.2.0`, devkitPPC r51, `libogc 3.2.1`, `libfat-ogc 2.1.0`, `elf2dol`.
 - Reference/rollback target remains `docker.io/devkitpro/devkitppc@sha256:04bab308c032848c1ca5a09c02b4aaa4d505efd7996aab05b9a4eb15231b2868`.
 - `WII_IMAGE=<image>` overrides the default.
