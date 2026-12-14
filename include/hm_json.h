@@ -43,7 +43,15 @@ int hm_json_obj_get(const char *js, const hm_jtok_t *toks, int ntoks, int obj_id
 /* Find element token index `elem_i` inside array token `arr_idx`, or -1 if out of bounds */
 int hm_json_arr_get(const hm_jtok_t *toks, int ntoks, int arr_idx, int elem_i);
 
-/* Unescape a JSON string token into `out` (NUL-terminated). Returns written length or -1. */
+/*
+ * Unescape a JSON string token into `out` (NUL-terminated). Returns written
+ * length or -1. Supports \" \\ \/ \b \f \n \r \t and \uXXXX (BMP and
+ * surrogate pairs, emitted as UTF-8). \u0000 is an error: the API returns a
+ * NUL-terminated C string, so an embedded NUL cannot be represented and is
+ * unsupported. Any malformed escape (short/non-hex \u digits, lone or
+ * unmatched surrogate, unknown escape) is a hard error: returns -1 and
+ * sets out[0]='\0' when out/out_cap permit, with no partial output.
+ */
 int hm_json_unescape(const char *js, const hm_jtok_t *tok, char *out, size_t out_cap);
 
 /* Parse integer from primitive token. Returns true on success. */

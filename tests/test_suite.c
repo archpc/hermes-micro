@@ -765,6 +765,94 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
         hm_runtime_free(&rt);
     }
 
+    /* ---- Test 13: JSON \uXXXX decoding + SSE malformed-escape fail-closed ---- */
+    {
+        unsigned char dec[32];
+        int ntoks;
+        int vtok;
+        int w;
+
+        /* BMP 2-byte: \u00e9 -> C3 A9 */
+        {
+            const char *js = "{\"s\":\"\\u00e9\"}";
+            const unsigned char expb[] = {0xC3, 0xA9};
+            ntoks = hm_json_parse(js, strlen(js), g_toks, 512);
+            vtok = (ntoks > 0) ? hm_json_obj_get(js, g_toks, ntoks, 0, "s") : -1;
+            memset(dec, 0, sizeof(dec));
+            w = (vtok >= 0) ? hm_json_unescape(js, &g_toks[vtok], (char *)dec, sizeof(dec)) : -1;
+            record_check(out, w == 2 && memcmp(dec, expb, sizeof(expb)) == 0 && dec[2] == '\0',
+                         "t13_bmp_eacute");
+        }
+
+        /* 3-byte: \u20ac -> E2 82 AC */
+        {
+            const char *js = "{\"s\":\"\\u20ac\"}";
+            const unsigned char expb[] = {0xE2, 0x82, 0xAC};
+            ntoks = hm_json_parse(js, strlen(js), g_toks, 512);
+            vtok = (ntoks > 0) ? hm_json_obj_get(js, g_toks, ntoks, 0, "s") : -1;
+            memset(dec, 0, sizeof(dec));
+            w = (vtok >= 0) ? hm_json_unescape(js, &g_toks[vtok], (char *)dec, sizeof(dec)) : -1;
+            record_check(out, w == 3 && memcmp(dec, expb, sizeof(expb)) == 0 && dec[3] == '\0',
+                         "t13_three_byte_euro");
+        }
+
+        /* Surrogate pair: \ud83d\ude00 -> U+1F600 -> F0 9F 98 80 */
+        {
+            const char *js = "{\"s\":\"\\ud83d\\ude00\"}";
+            const unsigned char expb[] = {0xF0, 0x9F, 0x98, 0x80};
+            ntoks = hm_json_parse(js, strlen(js), g_toks, 512);
+            vtok = (ntoks > 0) ? hm_json_obj_get(js, g_toks, ntoks, 0, "s") : -1;
+            memset(dec, 0, sizeof(dec));
+            w = (vtok >= 0) ? hm_json_unescape(js, &g_toks[vtok], (char *)dec, sizeof(dec)) : -1;
+            record_check(out, w == 4 && memcmp(dec, expb, sizeof(expb)) == 0 && dec[4] == '\0',
+                         "t13_surrogate_pair_emoji");
+        }
+
+        /* Mixed: a\u00e9b -> 'a', C3, A9, 'b' */
+        {
+            const char *js = "{\"s\":\"a\\u00e9b\"}";
+            const unsigned char expb[] = {'a', 0xC3, 0xA9, 'b'};
+            ntoks = hm_json_parse(js, strlen(js), g_toks, 512);
+            vtok = (ntoks > 0) ? hm_json_obj_get(js, g_toks, ntoks, 0, "s") : -1;
+            memset(dec, 0, sizeof(dec));
+            w = (vtok >= 0) ? hm_json_unescape(js, &g_toks[vtok], (char *)dec, sizeof(dec)) : -1;
+            record_check(out, w == 4 && memcmp(dec, expb, sizeof(expb)) == 0 && dec[4] == '\0',
+                         "t13_mixed_ascii_bmp");
+        }
+
+        /* Malformed: each must return -1 with empty output (dec[0] pre-set to 'X'). */
+        {
+            static const struct { const char *js; const char *name; } bad[] = {
+                {"{\"s\":\"\\ud83d\"}", "t13_malformed_lone_high"},
+                {"{\"s\":\"\\ude00\"}", "t13_malformed_lone_low"},
+                {"{\"s\":\"\\ud83d\\u0041\"}", "t13_malformed_high_then_bmp"},
+                {"{\"s\":\"\\u12\"}", "t13_malformed_short_hex"},
+                {"{\"s\":\"\\u12g4\"}", "t13_malformed_non_hex"},
+                {"{\"s\":\"\\u0000\"}", "t13_malformed_nul_escape"},
+            };
+            for (size_t bi = 0; bi < sizeof(bad) / sizeof(bad[0]); bi++) {
+                const char *js = bad[bi].js;
+                ntoks = hm_json_parse(js, strlen(js), g_toks, 512);
+                vtok = (ntoks > 0) ? hm_json_obj_get(js, g_toks, ntoks, 0, "s") : -1;
+                memset(dec, 'X', sizeof(dec));
+                w = (vtok >= 0) ? hm_json_unescape(js, &g_toks[vtok], (char *)dec, sizeof(dec)) : -1;
+                record_check(out, w == -1 && dec[0] == '\0', bad[bi].name);
+            }
+        }
+
+        /* SSE propagation: malformed content escape fails the stream. */
+        {
+            static hm_sse_parser_t sp;
+            const char *chunk =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\\ud800\"}}]}\n\n";
+            int rc;
+            hm_sse_init(&sp, NULL, NULL);
+            rc = hm_sse_feed(&sp, chunk, strlen(chunk));
+            record_check(out, rc == -1 && sp.has_error && sp.content_len == 0,
+                         "t13_sse_malformed_content_fails");
+        }
+    }
+
     out->elapsed_us = now_us(plat_ctx) - t0;
     hm_mem_stats_t ms;
     mem_stats_fn(plat_ctx, &ms);

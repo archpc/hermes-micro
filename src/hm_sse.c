@@ -77,7 +77,9 @@ static void process_data_json(hm_sse_parser_t *p, const char *js, size_t len) {
     int content = hm_json_obj_get(js, toks, n, delta, "content");
     if (content >= 0 && toks[content].type == HM_J_STRING) {
         int w = hm_json_unescape(js, &toks[content], tmp, sizeof(tmp));
-        if (w > 0) {
+        if (w < 0) {
+            p->has_error = true;
+        } else if (w > 0) {
             append_str(p->content, &p->content_len, sizeof(p->content), tmp, (size_t)w);
             if (p->on_text) p->on_text(p->on_text_ctx, tmp, (size_t)w, false);
         }
@@ -87,7 +89,9 @@ static void process_data_json(hm_sse_parser_t *p, const char *js, size_t len) {
     if (reasoning < 0) reasoning = hm_json_obj_get(js, toks, n, delta, "reasoning_content");
     if (reasoning >= 0 && toks[reasoning].type == HM_J_STRING) {
         int w = hm_json_unescape(js, &toks[reasoning], tmp, sizeof(tmp));
-        if (w > 0) {
+        if (w < 0) {
+            p->has_error = true;
+        } else if (w > 0) {
             append_str(p->reasoning, &p->reasoning_len, sizeof(p->reasoning), tmp, (size_t)w);
             if (p->on_text) p->on_text(p->on_text_ctx, tmp, (size_t)w, true);
         }
@@ -126,7 +130,9 @@ static void process_data_json(hm_sse_parser_t *p, const char *js, size_t len) {
                 int args_tok = hm_json_obj_get(js, toks, n, fn_tok, "arguments");
                 if (args_tok >= 0 && toks[args_tok].type == HM_J_STRING) {
                     int w = hm_json_unescape(js, &toks[args_tok], tmp, sizeof(tmp));
-                    if (w > 0) {
+                    if (w < 0) {
+                        p->has_error = true;
+                    } else if (w > 0) {
                         append_str(slot->arguments, &slot->args_len, sizeof(slot->arguments),
                                    tmp, (size_t)w);
                     }
