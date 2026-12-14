@@ -29,7 +29,7 @@ TEST_SRCS := tests/test_suite.c
 HOST_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Itests
 MBEDTLS_INC := -Iinclude -Ithird_party/mbedtls/include -Ithird_party/mbedtls/library -DMBEDTLS_CONFIG_FILE=\"hm_mbedtls_config.h\"
 
-.PHONY: host-build host-test wii-build wii-dolphin p1a-certs p1a-host-build p1a-wii-build p1a-wii-test-build p1a-dolphin clean
+.PHONY: host-build host-test wii-build wii-dolphin p1a-certs p1a-certs-refresh p1a-host-build p1a-wii-build p1a-wii-test-build p1a-dolphin clean
 
 host-build: build/hm_test_host
 
@@ -66,7 +66,13 @@ wii-dolphin: wii-build
 	  -C Logger.Logs.IOS_STM=True \
 	  -e $(WORK_DIR)/build/hm_test_wii.dol
 
+# Idempotent: regenerating certs invalidates every binary that embedded the
+# previous CA (build/certs/test_ca_pem.h) and any running test server.
 p1a-certs:
+	@test -f build/certs/srv.crt || python3 tests/local_https_server.py --gen-only
+
+p1a-certs-refresh:
+	rm -rf build/certs
 	python3 tests/local_https_server.py --gen-only
 
 fetch-mbedtls:
