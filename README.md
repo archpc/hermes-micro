@@ -85,6 +85,11 @@ make host-test
 make wii-dolphin
 python3 tests/read_fat32_file.py dolphin-user/Load/WiiSD.raw hm_phase0_result.txt
 
+# Phase 1A and entropy targets need the loopback fixture server running with the
+# same CA the binary embedded (build/certs/test_ca_pem.h). Certs are generated
+# once by p1a-certs and reused; restart the server after p1a-certs-refresh.
+python3 tests/local_https_server.py --reuse-certs &
+
 # Phase 1A (fetches and SHA-256-verifies Mbed TLS 3.6.8 automatically)
 make p1a-host-build
 make p1a-wii-build        # fail-closed entropy (production semantics)
