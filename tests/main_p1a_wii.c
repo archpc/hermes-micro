@@ -91,6 +91,14 @@ static void wii_close(void *ctx, int fd) {
     net_close(fd);
 }
 
+static int wii_timeout(void *ctx, int fd, uint32_t ms) {
+    (void)ctx;
+    struct timeval tv;
+    tv.tv_sec = (long)(ms / 1000u);
+    tv.tv_usec = (long)((ms % 1000u) * 1000u);
+    return net_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -119,7 +127,7 @@ int main(int argc, char **argv) {
         mode = 2;
     }
 
-    hm_sock_ops_t sock = { NULL, wii_connect, wii_send, wii_recv, wii_close };
+    hm_sock_ops_t sock = { NULL, wii_connect, wii_send, wii_recv, wii_close, wii_timeout };
     hm_p1a_report_t rep;
 
     hm_run_phase1a_suite(mode, &sock, "sd:",

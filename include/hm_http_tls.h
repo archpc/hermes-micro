@@ -10,13 +10,21 @@
 extern "C" {
 #endif
 
-/* Minimal 4-function TCP socket vtable (POSIX on host, libogc net_* on Wii) */
+/* Error codes (negative returns from hm_http_tls_post_sse) */
+#define HM_TLS_ERR_NO_ENTROPY (-20)   /* no provisioned seed on a fail-closed target */
+#define HM_TLS_ERR_BAD_CLOCK  (-21)   /* RTC outside the accepted window */
+#define HM_TLS_ERR_IO_TIMEOUT (-22)   /* socket receive timeout */
+
+/* Minimal TCP socket vtable (POSIX on host, libogc net_* on Wii) */
 typedef struct hm_sock_ops {
     void *ctx;
     int  (*connect)(void *ctx, const char *host, uint16_t port);
     int  (*send)(void *ctx, int fd, const unsigned char *buf, size_t len);
     int  (*recv)(void *ctx, int fd, unsigned char *buf, size_t len);
     void (*close)(void *ctx, int fd);
+    /* Optional: SO_RCVTIMEO-style timeout so a stalled peer cannot spin the
+     * blocking BIO forever. NULL = leave the platform default. */
+    int  (*set_timeout)(void *ctx, int fd, uint32_t ms);
 } hm_sock_ops_t;
 
 typedef struct hm_http_tls_cfg {
@@ -32,6 +40,17 @@ typedef struct hm_http_tls_cfg {
 
     const unsigned char *ca_pem;      /* NUL-terminated PEM CA bundle */
     size_t               ca_pem_len;  /* strlen(ca_pem) + 1 */
+
+    /*
+     * One-shot per-boot seed file (manual provisioning milestone). When set,
+     * the file is consumed for the TLS DRBG and TLS fails closed if it is
+     * missing or malformed. When NULL, host builds use the OS CSPRNG and
+     * Broadway builds fail closed unless built with the loopback test opt-in.
+     */
+    const char          *seed_path;
+
+    /* Optional socket receive timeout applied after connect (0 = platform default) */
+    uint32_t             io_timeout_ms;
 
     /* Output telemetry from last call */
     const void          *stack_base;         /* optional: &local_in_main for stack depth measurement */

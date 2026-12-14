@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -99,6 +100,14 @@ static void posix_close(void *ctx, int fd) {
     close(fd);
 }
 
+static int posix_timeout(void *ctx, int fd, uint32_t ms) {
+    (void)ctx;
+    struct timeval tv;
+    tv.tv_sec = (time_t)(ms / 1000u);
+    tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
 int main(int argc, char **argv) {
     int mode = (argc > 1) ? atoi(argv[1]) : 1;
     const char *store_dir = (argc > 2) ? argv[2] : "build/p1a_host_store";
@@ -106,7 +115,8 @@ int main(int argc, char **argv) {
 
     mbedtls_platform_set_calloc_free(tracked_calloc, tracked_free_1);
 
-    hm_sock_ops_t sock = { NULL, posix_connect, posix_send, posix_recv, posix_close };
+    hm_sock_ops_t sock = { NULL, posix_connect, posix_send, posix_recv, posix_close,
+                           posix_timeout };
     hm_p1a_report_t rep;
 
     hm_run_phase1a_suite(mode, &sock, store_dir,

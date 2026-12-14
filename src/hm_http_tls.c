@@ -1,7 +1,9 @@
 #include "hm_http_tls.h"
+#include "hm_seed.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
+#include "mbedtls/hmac_drbg.h"
 #include "mbedtls/platform_time.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
@@ -9,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Portable mbedtls_ms_time() for newlib/Wii (MBEDTLS_PLATFORM_MS_TIME_ALT) */
 static uint64_t g_ms_counter = 0;
@@ -163,6 +166,7 @@ typedef struct tls_bundle {
     mbedtls_x509_crt         cacert;
     mbedtls_ctr_drbg_context ctr_drbg;
     mbedtls_entropy_context  entropy;
+    mbedtls_hmac_drbg_context hmac_drbg;  /* used only with a provisioned seed */
 } tls_bundle_t;
 
 int hm_http_tls_post_sse(hm_http_tls_cfg_t *cfg,
@@ -173,6 +177,36 @@ int hm_http_tls_post_sse(hm_http_tls_cfg_t *cfg,
     if (!cfg || !cfg->sock || !cfg->host || !cfg->sni_host || !cfg->path || !cfg->ca_pem) {
         return -1;
     }
+
+    /* RTC sanity gate: an implausible clock cannot be used for validity checks. */
+    if (!hm_rtc_plausible((uint64_t)time(NULL))) {
+        cfg->last_tls_err = HM_TLS_ERR_BAD_CLOCK;
+        return HM_TLS_ERR_BAD_CLOCK;
+    }
+
+    /*
+     * Entropy policy:
+     *   provisioned seed  -> HMAC-DRBG seeded from exactly those bytes (all builds)
+     *   no seed, host     -> kernel CSPRNG via the hardware-poll hook
+     *   no seed, Broadway -> fail closed, unless the loopback test build opted in
+     */
+    hm_seed_t seed;
+    memset(&seed, 0, sizeof(seed));
+    bool have_seed = false;
+    if (cfg->seed_path) {
+        if (hm_seed_load_once(cfg->seed_path, &seed) != HM_SEED_OK || !hm_seed_valid(&seed)) {
+            hm_seed_wipe(&seed);
+            cfg->last_tls_err = HM_TLS_ERR_NO_ENTROPY;
+            return HM_TLS_ERR_NO_ENTROPY;
+        }
+        have_seed = true;
+    }
+#if !defined(__APPLE__) && !defined(HM_ALLOW_UNSAFE_TEST_ENTROPY)
+    if (!have_seed) {
+        cfg->last_tls_err = HM_TLS_ERR_NO_ENTROPY;
+        return HM_TLS_ERR_NO_ENTROPY;
+    }
+#endif
 
     cfg->last_handshake_us = 0;
     cfg->last_total_us = 0;
@@ -195,15 +229,18 @@ int hm_http_tls_post_sse(hm_http_tls_cfg_t *cfg,
     mbedtls_x509_crt_init(&tb->cacert);
     mbedtls_ctr_drbg_init(&tb->ctr_drbg);
     mbedtls_entropy_init(&tb->entropy);
+    mbedtls_hmac_drbg_init(&tb->hmac_drbg);
 
     int ret = -1;
     int fd = -1;
     int http_status = -1;
 
     const char *pers = "hermes_micro_tls";
-    ret = mbedtls_ctr_drbg_seed(&tb->ctr_drbg, mbedtls_entropy_func, &tb->entropy,
-                                (const unsigned char *)pers, strlen(pers));
-    if (ret != 0) goto cleanup;
+    if (!have_seed) {
+        ret = mbedtls_ctr_drbg_seed(&tb->ctr_drbg, mbedtls_entropy_func, &tb->entropy,
+                                    (const unsigned char *)pers, strlen(pers));
+        if (ret != 0) goto cleanup;
+    }
 
     ret = mbedtls_x509_crt_parse(&tb->cacert, cfg->ca_pem, cfg->ca_pem_len);
     if (ret < 0) goto cleanup;
@@ -217,7 +254,17 @@ int hm_http_tls_post_sse(hm_http_tls_cfg_t *cfg,
     /* Fail-closed certificate + hostname verification */
     mbedtls_ssl_conf_authmode(&tb->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&tb->conf, &tb->cacert, NULL);
-    mbedtls_ssl_conf_rng(&tb->conf, mbedtls_ctr_drbg_random, &tb->ctr_drbg);
+    if (have_seed) {
+        ret = mbedtls_hmac_drbg_seed_buf(&tb->hmac_drbg,
+                                         mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+                                         seed.bytes, seed.len);
+        hm_seed_wipe(&seed);
+        have_seed = false;
+        if (ret != 0) goto cleanup;
+        mbedtls_ssl_conf_rng(&tb->conf, mbedtls_hmac_drbg_random, &tb->hmac_drbg);
+    } else {
+        mbedtls_ssl_conf_rng(&tb->conf, mbedtls_ctr_drbg_random, &tb->ctr_drbg);
+    }
 
     ret = mbedtls_ssl_setup(&tb->ssl, &tb->conf);
     if (ret != 0) goto cleanup;
@@ -229,6 +276,10 @@ int hm_http_tls_post_sse(hm_http_tls_cfg_t *cfg,
     if (fd < 0) {
         ret = -10;
         goto cleanup;
+    }
+
+    if (cfg->io_timeout_ms > 0 && cfg->sock->set_timeout) {
+        (void)cfg->sock->set_timeout(cfg->sock->ctx, fd, cfg->io_timeout_ms);
     }
 
     bio_ctx_t bio = { cfg->sock, fd };
@@ -348,6 +399,7 @@ int hm_http_tls_post_sse(hm_http_tls_cfg_t *cfg,
     ret = (http_status > 0) ? http_status : -13;
 
 cleanup:
+    if (have_seed) hm_seed_wipe(&seed);
     if (ret < 0) cfg->last_tls_err = ret;
     if (fd >= 0) cfg->sock->close(cfg->sock->ctx, fd);
     mbedtls_ssl_free(&tb->ssl);
@@ -355,6 +407,7 @@ cleanup:
     mbedtls_x509_crt_free(&tb->cacert);
     mbedtls_ctr_drbg_free(&tb->ctr_drbg);
     mbedtls_entropy_free(&tb->entropy);
+    mbedtls_hmac_drbg_free(&tb->hmac_drbg);
     free(tb);
 
     uint64_t t_end = cfg->now_us ? cfg->now_us(cfg->clock_ctx) : 0;

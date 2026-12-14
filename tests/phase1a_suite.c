@@ -199,6 +199,47 @@ void hm_run_phase1a_suite(int mode,
               "p1a_run1_torn_tail_preserves_later_record");
         hm_transcript_free(tr3, &hal);
         free_fn(plat_ctx, tr3);
+    } else if (mode == 3 || mode == 4) {
+        /*
+         * Entropy gate. Mode 3: the operator has provisioned a seed file, so
+         * TLS must complete using the seeded DRBG and consume the file.
+         * Mode 4: no seed file, so the runtime must fail closed before any
+         * ClientHello.
+         */
+        char seed_path[160];
+        snprintf(seed_path, sizeof(seed_path), "%s/hm_seed%s.bin", store_dir,
+                 (mode == 3) ? "" : "_absent");
+        p->tls_cfg.sock = sock;
+        p->tls_cfg.now_us = now_us;
+        p->tls_cfg.clock_ctx = plat_ctx;
+        p->tls_cfg.host = "127.0.0.1";
+        p->tls_cfg.port = 18443;
+        p->tls_cfg.sni_host = "localhost";
+        p->tls_cfg.path = "/v1/chat/completions";
+        p->tls_cfg.ca_pem = ca_pem;
+        p->tls_cfg.ca_pem_len = ca_pem_len;
+        p->tls_cfg.seed_path = seed_path;
+        p->tls_cfg.io_timeout_ms = 5000;
+
+        int rc = hm_http_tls_post_sse(&p->tls_cfg, "{}", 2, NULL, NULL);
+        out->handshake_us = p->tls_cfg.last_handshake_us;
+        if (mode == 3) {
+            check(out, rc == 200, "p1a_entropy_seeded_tls_ok");
+            check(out, p->tls_cfg.last_tls_err == 0 && p->tls_cfg.last_verify_flags == 0,
+                  "p1a_entropy_seeded_chain_verified");
+            FILE *sf = fopen(seed_path, "rb");
+            bool still_there = (sf != NULL);
+            if (sf) fclose(sf);
+            check(out, !still_there, "p1a_entropy_seed_consumed");
+            check(out, p->tls_cfg.last_handshake_us > 0, "p1a_entropy_seeded_handshake_timed");
+        } else {
+            check(out, rc == HM_TLS_ERR_NO_ENTROPY, "p1a_entropy_missing_fail_closed");
+            check(out, p->tls_cfg.last_tls_err == HM_TLS_ERR_NO_ENTROPY,
+                  "p1a_entropy_missing_error_code");
+            check(out, p->tls_cfg.last_handshake_us == 0 &&
+                       p->tls_cfg.last_verify_flags == 0,
+                  "p1a_entropy_missing_no_handshake");
+        }
     } else {
         /* Run 2: Independent process / emulator boot recovery verification */
         hm_transcript_t *tr = (hm_transcript_t *)alloc_fn(plat_ctx, sizeof(hm_transcript_t));

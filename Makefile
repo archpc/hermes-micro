@@ -31,7 +31,44 @@ TEST_SRCS := tests/test_suite.c tests/test_seed_suite.c tests/test_live_suite.c
 HOST_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Itests
 MBEDTLS_INC := -Iinclude -Ithird_party/mbedtls/include -Ithird_party/mbedtls/library -DMBEDTLS_CONFIG_FILE=\"hm_mbedtls_config.h\"
 
-.PHONY: host-build host-test wii-build wii-dolphin p1a-certs p1a-certs-refresh p1a-host-build p1a-wii-build p1a-wii-test-build p1a-dolphin clean
+entropy-host-build: p1a-certs build/libmbedtls_host.a
+	cc $(HOST_CFLAGS) $(MBEDTLS_INC) -Ibuild/certs \
+	  -o build/hm_entropy_host $(CORE_SRCS) src/hm_http_tls.c src/hm_store_file.c \
+	  tests/phase1a_suite.c tests/main_entropy_host.c build/libmbedtls_host.a
+	size build/hm_entropy_host
+
+# Production entropy policy (no unsafe test opt-in): must fail closed without a
+# provisioned seed. The harness provisions one, consumes it, then tests absence.
+entropy-wii-build: p1a-certs
+	container run --rm --name hermes-micro-dkp-entropy \
+	  -v $(WORK_DIR):/work -w /work \
+	  $(DKP_IMAGE) \
+	  bash -lc 'export PATH=/opt/devkitpro/devkitPPC/bin:$$PATH && \
+	    if [ ! -f build/libmbedtls_wii.a ]; then echo "run make p1a-wii-build first"; exit 1; fi && \
+	    powerpc-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -DGEKKO -mrvl -mcpu=750 -meabi -mhard-float \
+	      -Iinclude -Itests -Ibuild/certs -Ithird_party/mbedtls/include -I/opt/devkitpro/libogc/include \
+	      -DMBEDTLS_CONFIG_FILE=\"hm_mbedtls_config.h\" -Ithird_party/mbedtls/library \
+	      -L/opt/devkitpro/libogc/lib/wii \
+	      -o build/hm_entropy_wii.elf $(CORE_SRCS) src/hm_http_tls.c src/hm_store_file.c \
+	      tests/phase1a_suite.c tests/main_entropy_wii.c build/libmbedtls_wii.a -lfat -logc -lm && \
+	    elf2dol build/hm_entropy_wii.elf build/hm_entropy_wii.dol && \
+	    powerpc-eabi-size build/hm_entropy_wii.elf'
+
+entropy-dolphin: entropy-wii-build
+	@mkdir -p dolphin-entropy
+	$(DOLPHIN) --batch --user $(WORK_DIR)/dolphin-entropy \
+	  -C Dolphin.Core.GFXBackend=Null \
+	  -C Dolphin.DSP.Backend=NoAudio \
+	  -C Dolphin.Core.WiiSDCard=True \
+	  -C Dolphin.Core.EnableCustomRTC=True \
+	  -C Dolphin.Core.CustomRTCValue=$$(date +%s) \
+	  -C Logger.Options.WriteToFile=True \
+	  -C Logger.Options.Verbosity=4 \
+	  -C Logger.Logs.BOOT=True \
+	  -C Logger.Logs.IOS_STM=True \
+	  -e $(WORK_DIR)/build/hm_entropy_wii.dol
+
+.PHONY: host-build host-test wii-build wii-dolphin p1a-certs p1a-certs-refresh p1a-host-build p1a-wii-build p1a-wii-test-build p1a-dolphin entropy-host-build entropy-wii-build entropy-dolphin clean
 
 host-build: build/hm_test_host
 
