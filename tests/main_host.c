@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "test_live_suite.h"
 #include "test_suite.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -52,7 +53,18 @@ int main(void) {
     host_ctx_t hc = {0};
     hm_test_report_t rep;
 
+    uint64_t t0 = host_now_us(NULL);
     hm_run_phase0_suite(host_now_us, host_alloc, host_free, host_mem_stats, &hc, &rep);
+
+    const char *tmp_dir = getenv("TMPDIR");
+    if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
+    hm_run_live_suite(tmp_dir, &rep);
+
+    hm_mem_stats_t ms;
+    host_mem_stats(&hc, &ms);
+    rep.elapsed_us = host_now_us(NULL) - t0;
+    rep.peak_bytes = ms.peak_bytes;
+    rep.current_bytes = ms.current_bytes;
 
     printf("ARCH=host-arm64 PASS=%" PRIu32 " FAIL=%" PRIu32
            " PARITY=0x%016" PRIx64 " TIME_US=%" PRIu64

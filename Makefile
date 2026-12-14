@@ -17,6 +17,7 @@ CORE_SRCS := \
 	src/hm_acct.c \
 	src/hm_store.c \
 	src/hm_delegate.c \
+	src/hm_live.c \
 	src/hm_runtime.c
 
 P1A_SRCS := \
@@ -24,7 +25,7 @@ P1A_SRCS := \
 	src/hm_store_file.c \
 	tests/phase1a_suite.c
 
-TEST_SRCS := tests/test_suite.c
+TEST_SRCS := tests/test_suite.c tests/test_live_suite.c
 
 HOST_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Itests
 MBEDTLS_INC := -Iinclude -Ithird_party/mbedtls/include -Ithird_party/mbedtls/library -DMBEDTLS_CONFIG_FILE=\"hm_mbedtls_config.h\"
