@@ -1,4 +1,5 @@
 #include "test_live_suite.h"
+#include "test_seed_suite.h"
 #include "test_suite.h"
 #include <fat.h>
 #include <gccore.h>
@@ -69,6 +70,7 @@ int main(int argc, char **argv) {
     bool fat_ok = fatInitDefault();
     uint64_t t0 = wii_now_us(NULL);
     hm_run_phase0_suite(wii_now_us, wii_alloc, wii_free, wii_mem_stats, &wc, &rep);
+    hm_run_seed_suite("sd:", &rep);
     hm_run_live_suite("sd:", &rep);
 
     hm_mem_stats_t ms;
