@@ -14,6 +14,7 @@ typedef struct hm_file_store {
     int    fail_append_on_call; /* 1-based fault injection for testing; 0 = off */
     int    append_calls;
     size_t corrupted_lines_skipped;
+    size_t torn_tail_repairs;    /* partial trailing lines terminated before append */
 } hm_file_store_t;
 
 void hm_file_store_init(hm_file_store_t *fs, const char *base_dir);

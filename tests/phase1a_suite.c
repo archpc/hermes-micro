@@ -177,6 +177,28 @@ void hm_run_phase1a_suite(int mode,
         check(out, w1 == 0 && w2 == 0 && w3 == 0, "p1a_run1_write_crash_fixture");
         hm_transcript_free(tr, &hal);
         free_fn(plat_ctx, tr);
+
+        /* 5. Torn-tail repair: appending after a partial frame keeps later records */
+        hm_transcript_t *tr2 = (hm_transcript_t *)alloc_fn(plat_ctx, sizeof(hm_transcript_t));
+        hm_transcript_init(tr2, "p1a_repair");
+        int a1 = hm_store_append_msg(tr2, &hal, HM_ROLE_USER, "before tear", NULL, NULL, NULL, 0);
+        int inj = hm_file_store_inject_partial_write(&p->fstore, "p1a_repair",
+                      "p1a_repair-2\t1\t40\tdeadbeefdeadbeef\t{\"role\":");
+        int a2 = hm_store_append_msg(tr2, &hal, HM_ROLE_ASSISTANT, "after tear", NULL, NULL, NULL, 0);
+        hm_transcript_free(tr2, &hal);
+        free_fn(plat_ctx, tr2);
+
+        hm_transcript_t *tr3 = (hm_transcript_t *)alloc_fn(plat_ctx, sizeof(hm_transcript_t));
+        hm_transcript_init(tr3, "p1a_repair");
+        hm_recovery_report_t rep2;
+        int rrc = hm_store_recover(tr3, &hal, &rep2);
+        check(out, a1 == 0 && inj == 0 && a2 == 0, "p1a_run1_torn_tail_appends_ok");
+        check(out, p->fstore.torn_tail_repairs == 1, "p1a_run1_torn_tail_repaired");
+        check(out, rrc == 0 && rep2.replayed_records == 2 && tr3->count == 2 &&
+                   strcmp(tr3->msgs[1].content, "after tear") == 0,
+              "p1a_run1_torn_tail_preserves_later_record");
+        hm_transcript_free(tr3, &hal);
+        free_fn(plat_ctx, tr3);
     } else {
         /* Run 2: Independent process / emulator boot recovery verification */
         hm_transcript_t *tr = (hm_transcript_t *)alloc_fn(plat_ctx, sizeof(hm_transcript_t));
