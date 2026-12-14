@@ -1,4 +1,9 @@
-DKP_IMAGE := docker.io/devkitpro/devkitppc@sha256:04bab308c032848c1ca5a09c02b4aaa4d505efd7996aab05b9a4eb15231b2868
+# Reproducible Wii cross-build image: source-built devkitPPC r51 on Void Linux
+# glibc (arm64), pinned locally as devkitppc-void@sha256:535c7a4402ac22978a136e12e6d38d751a8a6abe4dafacf73478db7a0ebcdd32.
+# The official devkitpro/devkitppc image remains the reference/rollback target:
+#   docker.io/devkitpro/devkitppc@sha256:04bab308c032848c1ca5a09c02b4aaa4d505efd7996aab05b9a4eb15231b2868
+WII_IMAGE ?= devkitppc-void:baseline
+DKP_IMAGE := $(WII_IMAGE)
 DOLPHIN   := /Applications/Dolphin.app/Contents/MacOS/Dolphin
 WORK_DIR  := $(CURDIR)
 MBEDTLS_VER := 3.6.8
@@ -19,14 +24,12 @@ P1A_SRCS := \
 	src/hm_store_file.c \
 	tests/phase1a_suite.c
 
-MBEDTLS_SRCS := $(wildcard third_party/mbedtls/library/*.c)
-
 TEST_SRCS := tests/test_suite.c
 
 HOST_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Itests
 MBEDTLS_INC := -Iinclude -Ithird_party/mbedtls/include -Ithird_party/mbedtls/library -DMBEDTLS_CONFIG_FILE=\"hm_mbedtls_config.h\"
 
-.PHONY: host-build host-test wii-build wii-dolphin p1a-certs p1a-host-build p1a-wii-build clean
+.PHONY: host-build host-test wii-build wii-dolphin p1a-certs p1a-host-build p1a-wii-build p1a-wii-test-build p1a-dolphin clean
 
 host-build: build/hm_test_host
 
@@ -78,7 +81,7 @@ fetch-mbedtls:
 
 build/libmbedtls_host.a: fetch-mbedtls include/hm_mbedtls_config.h
 	@mkdir -p build/mbedtls_host
-	@for f in $(MBEDTLS_SRCS); do \
+	@for f in third_party/mbedtls/library/*.c; do \
 	  cc -std=c11 -O2 $(MBEDTLS_INC) -c $$f -o build/mbedtls_host/$$(basename $$f .c).o || exit 1; \
 	done
 	ar rcs $@ build/mbedtls_host/*.o
@@ -87,6 +90,9 @@ p1a-host-build: p1a-certs build/libmbedtls_host.a
 	cc $(HOST_CFLAGS) $(MBEDTLS_INC) -Ibuild/certs \
 	  -o build/hm_p1a_host $(CORE_SRCS) $(P1A_SRCS) tests/main_p1a_host.c build/libmbedtls_host.a
 	size build/hm_p1a_host
+
+p1a-wii-test-build: P1A_EXTRA_CFLAGS = -DHM_ALLOW_UNSAFE_TEST_ENTROPY
+p1a-wii-test-build: p1a-wii-build
 
 p1a-wii-build: p1a-certs
 	@mkdir -p build/mbedtls_wii
@@ -104,6 +110,7 @@ p1a-wii-build: p1a-certs
 	      powerpc-eabi-ar rcs build/libmbedtls_wii.a build/mbedtls_wii/*.o; \
 	    fi && \
 	    powerpc-eabi-gcc -std=c11 -O2 -Wall -Wextra -Werror -DGEKKO -mrvl -mcpu=750 -meabi -mhard-float \
+	      $(P1A_EXTRA_CFLAGS) \
 	      -Iinclude -Itests -Ibuild/certs -Ithird_party/mbedtls/include -I/opt/devkitpro/libogc/include \
 	      -DMBEDTLS_CONFIG_FILE=\"hm_mbedtls_config.h\" \
 	      -L/opt/devkitpro/libogc/lib/wii \
@@ -111,6 +118,24 @@ p1a-wii-build: p1a-certs
 	      build/libmbedtls_wii.a -lfat -logc -lm && \
 	    elf2dol build/hm_p1a_wii.elf build/hm_p1a_wii.dol && \
 	    powerpc-eabi-size build/hm_p1a_wii.elf'
+
+# Phase 1A in Dolphin. Run twice for the cross-boot recovery pass: the first boot
+# writes the crash fixture and an SD flag, the second boot consumes it.
+# EnableCustomRTC/CustomRTCValue pin the emulated RTC to UTC, because the cert
+# fixtures are issued in UTC and newlib reports RTC time without a timezone.
+p1a-dolphin: p1a-wii-test-build
+	@mkdir -p dolphin-p1a
+	$(DOLPHIN) --batch --user $(WORK_DIR)/dolphin-p1a \
+	  -C Dolphin.Core.GFXBackend=Null \
+	  -C Dolphin.DSP.Backend=NoAudio \
+	  -C Dolphin.Core.WiiSDCard=True \
+	  -C Dolphin.Core.EnableCustomRTC=True \
+	  -C Dolphin.Core.CustomRTCValue=$$(date +%s) \
+	  -C Logger.Options.WriteToFile=True \
+	  -C Logger.Options.Verbosity=4 \
+	  -C Logger.Logs.BOOT=True \
+	  -C Logger.Logs.IOS_STM=True \
+	  -e $(WORK_DIR)/build/hm_p1a_wii.dol
 
 clean:
 	rm -rf build

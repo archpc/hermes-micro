@@ -69,12 +69,21 @@ python3 tests/read_fat32_file.py dolphin-user/Load/WiiSD.raw hm_phase0_result.tx
 
 # Phase 1A (fetches and SHA-256-verifies Mbed TLS 3.6.8 automatically)
 make p1a-host-build
-make p1a-wii-build
+make p1a-wii-build        # fail-closed entropy (production semantics)
+make p1a-wii-test-build   # loopback-only build with -DHM_ALLOW_UNSAFE_TEST_ENTROPY
+
+# Phase 1A under Dolphin, twice (run 1 writes the crash fixture, run 2 recovers it)
+make p1a-dolphin
+make p1a-dolphin
 ```
 
-Pinned build container:
-`docker.io/devkitpro/devkitppc@sha256:04bab308c032848c1ca5a09c02b4aaa4d505efd7996aab05b9a4eb15231b2868`
-(`powerpc-eabi-gcc 16.2.0`, `devkitPPC r51-1`, `libogc 3.2.1-1`, `libfat-ogc 2.1.0-4`).
+Pinned build container (source-built, local):
+`devkitppc-void@sha256:535c7a4402ac22978a136e12e6d38d751a8a6abe4dafacf73478db7a0ebcdd32`
+- Void Linux glibc arm64 image built from upstream devkitPro sources: `powerpc-eabi-gcc 16.2.0`, devkitPPC r51, `libogc 3.2.1`, `libfat-ogc 2.1.0`, `elf2dol`.
+- Reference/rollback target remains `docker.io/devkitpro/devkitppc@sha256:04bab308c032848c1ca5a09c02b4aaa4d505efd7996aab05b9a4eb15231b2868`.
+- `WII_IMAGE=<image>` overrides the default.
+
+Dolphin notes: `p1a-dolphin` pins the emulated RTC to UTC (`EnableCustomRTC`), because the local cert fixtures are issued in UTC and newlib reports RTC time without a timezone offset. Without it, certificate validity fails with `BADCERT_FUTURE` on a UTC-scheduled machine. `p1a-wii-test-build` exists only to make the loopback TLS fixture reachable; it must not be used for a live transport claim.
 
 ## Acknowledgments
 
