@@ -223,8 +223,15 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
                                                     req_buf, (size_t)req_len,
                                                     on_transport_chunk, sse);
         rt->hal->free(rt->hal->ctx, req_buf);
-        hm_sse_finish(sse);
-        if (http_status != 200 || sse->has_error) {
+
+        /*
+         * A stream is committable only after a terminal event. hm_sse_finish()
+         * flushes a final unterminated line, and [DONE] (or an equivalent
+         * terminal marker) must have been observed; a truncated stream would
+         * otherwise persist or execute an incomplete tool call.
+         */
+        int finish_rc = hm_sse_finish(sse);
+        if (http_status != 200 || finish_rc != 0 || sse->has_error || !sse->done) {
             rt->hal->free(rt->hal->ctx, sse);
             return HM_TURN_TRANSPORT_ERR;
         }

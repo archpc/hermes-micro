@@ -687,6 +687,84 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
         hm_runtime_free(&rt);
     }
 
+    /* ---- Test 10: truncated tool-call stream is not committed or executed ---- */
+    {
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+        env.sse_scripts[0] =
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_trunc\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_runtime_t rt;
+        hm_runtime_init(&rt, &hal, "sess10", "openrouter/test", "");
+        hm_tool_def_t td = { "echo", "echo", "{}", mock_echo_tool, &env, false, false };
+        hm_runtime_register_tool(&rt, &td);
+
+        char final_buf[64];
+        hm_turn_status_t st = hm_runtime_run_turn(&rt, "go", final_buf, sizeof(final_buf));
+
+        record_check(out, st == HM_TURN_TRANSPORT_ERR, "t10_truncated_stream_rejected");
+        record_check(out, env.tool_exec_calls == 0, "t10_truncated_no_tool_exec");
+        record_check(out, rt.transcript.count == 1 &&
+                          rt.transcript.msgs[0].role == HM_ROLE_USER,
+                     "t10_truncated_no_assistant_row");
+        record_check(out, rt.usage.grand_total == 0, "t10_truncated_no_usage");
+        hm_runtime_free(&rt);
+    }
+
+    /* ---- Test 11: terminal marker without trailing newline still completes ---- */
+    {
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+        env.sse_scripts[0] =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Tail\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]";
+
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_runtime_t rt;
+        hm_runtime_init(&rt, &hal, "sess11", "openrouter/test", "");
+        char final_buf[64];
+        hm_turn_status_t st = hm_runtime_run_turn(&rt, "go", final_buf, sizeof(final_buf));
+
+        record_check(out, st == HM_TURN_OK && strcmp(final_buf, "Tail") == 0,
+                     "t11_unterminated_done_flushed");
+        record_check(out, rt.transcript.count == 2 &&
+                          rt.transcript.msgs[1].role == HM_ROLE_ASSISTANT,
+                     "t11_unterminated_done_committed");
+        hm_runtime_free(&rt);
+    }
+
+    /* ---- Test 12: truncated text-only stream is not committed ---- */
+    {
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+        env.sse_scripts[0] =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"stop\"}]}\n\n";
+
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_runtime_t rt;
+        hm_runtime_init(&rt, &hal, "sess12", "openrouter/test", "");
+        char final_buf[64];
+        hm_turn_status_t st = hm_runtime_run_turn(&rt, "go", final_buf, sizeof(final_buf));
+
+        record_check(out, st == HM_TURN_TRANSPORT_ERR, "t12_truncated_text_rejected");
+        record_check(out, rt.transcript.count == 1 && final_buf[0] == '\0',
+                     "t12_truncated_text_not_committed");
+        hm_runtime_free(&rt);
+    }
+
     out->elapsed_us = now_us(plat_ctx) - t0;
     hm_mem_stats_t ms;
     mem_stats_fn(plat_ctx, &ms);
