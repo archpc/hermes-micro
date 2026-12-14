@@ -43,7 +43,15 @@ int hm_json_obj_get(const char *js, const hm_jtok_t *toks, int ntoks, int obj_id
 /* Find element token index `elem_i` inside array token `arr_idx`, or -1 if out of bounds */
 int hm_json_arr_get(const hm_jtok_t *toks, int ntoks, int arr_idx, int elem_i);
 
-/* Unescape a JSON string token into `out` (NUL-terminated). Returns written length or -1. */
+/*
+ * Unescape a JSON string token into `out` (NUL-terminated). Returns written
+ * length or -1. Supports \" \\ \/ \b \f \n \r \t and \uXXXX (BMP and
+ * surrogate pairs, emitted as UTF-8). \u0000 is an error: the API returns a
+ * NUL-terminated C string, so an embedded NUL cannot be represented and is
+ * unsupported. Any malformed escape (short/non-hex \u digits, lone or
+ * unmatched surrogate, unknown escape) is a hard error: returns -1 and
+ * sets out[0]='\0' when out/out_cap permit, with no partial output.
+ */
 int hm_json_unescape(const char *js, const hm_jtok_t *tok, char *out, size_t out_cap);
 
 /* Parse integer from primitive token. Returns true on success. */
@@ -51,6 +59,29 @@ bool hm_json_get_i64(const char *js, const hm_jtok_t *tok, int64_t *out);
 
 /* Escape `src` as a JSON string (without surrounding quotes) into `out`. Returns written len or -1. */
 int hm_json_escape(const char *src, size_t src_len, char *out, size_t out_cap);
+
+/* Exact escaped length of `src` (no NUL), for capacity preflight before escaping. */
+size_t hm_json_escape_len(const char *src, size_t src_len);
+
+/*
+ * Bounded JSON writer. A NULL buf is a pure sizing pass: nothing is written and
+ * only `len` is meaningful. Any write that would not fit sets `overflow`; callers
+ * must treat that as a hard failure instead of sending truncated JSON.
+ */
+typedef struct hm_jw {
+    char  *buf;
+    size_t cap;
+    size_t len;
+    bool   overflow;
+} hm_jw_t;
+
+void hm_jw_init(hm_jw_t *w, char *buf, size_t cap);
+void hm_jw_raw(hm_jw_t *w, const char *s, size_t n);
+void hm_jw_lit(hm_jw_t *w, const char *s);
+void hm_jw_esc(hm_jw_t *w, const char *s, size_t n);
+
+/* NUL-terminate a real buffer. False on overflow or missing space. */
+bool hm_jw_finish(hm_jw_t *w);
 
 #ifdef __cplusplus
 }

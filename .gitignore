@@ -17,3 +17,5 @@ tests/__pycache__/
 *.pem
 *.jsonl
 .DS_Store
+dolphin-*
+.worktrees/

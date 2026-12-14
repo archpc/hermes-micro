@@ -17,6 +17,7 @@
 #define MBEDTLS_SHA384_C
 #define MBEDTLS_SHA512_C
 #define MBEDTLS_CTR_DRBG_C
+#define MBEDTLS_HMAC_DRBG_C
 #define MBEDTLS_ENTROPY_C
 
 /* Asymmetric & X.509 (ECDSA P-256/P-384 + RSA-2048/4096 for OpenRouter & local CA) */

@@ -15,6 +15,26 @@ static void session_path(const hm_file_store_t *fs, const char *session_id,
     snprintf(out, cap, "%s/%.32s.jsonl", fs->base_dir, session_id ? session_id : "default");
 }
 
+/*
+ * 1 = file ends mid-line (a torn write), 0 = ends on a record boundary or has
+ * no data, -1 = I/O error. FAT32 has no atomic append, so a power loss can
+ * leave a partial frame; appending directly after it would concatenate the new
+ * record onto the fragment and lose both.
+ */
+static int tail_is_torn(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long end = ftell(f);
+    if (end < 0) { fclose(f); return -1; }
+    if (end == 0) { fclose(f); return 0; }
+    if (fseek(f, -1, SEEK_END) != 0) { fclose(f); return -1; }
+    int last = fgetc(f);
+    fclose(f);
+    if (last == EOF) return -1;
+    return (last == '\n') ? 0 : 1;
+}
+
 int hm_file_store_append(void *ctx,
                          const char *session_id,
                          const char *uid,
@@ -38,6 +58,21 @@ int hm_file_store_append(void *ctx,
 
     FILE *f = fopen(path, "ab");
     if (!f) return -1;
+
+    /* Repair a torn tail before writing: terminate the fragment so the new
+     * record starts on its own line. Replay skips the terminated fragment. */
+    int torn = tail_is_torn(path);
+    if (torn < 0) {
+        fclose(f);
+        return -1;
+    }
+    if (torn == 1) {
+        if (fputc('\n', f) == EOF) {
+            fclose(f);
+            return -1;
+        }
+        fs->torn_tail_repairs++;
+    }
 
     int hdr_n = fprintf(f, "%s\t%d\t%u\t%016" PRIx64 "\t",
                         uid, (int)kind, (unsigned)payload_len, h);

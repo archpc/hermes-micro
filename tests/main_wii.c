@@ -1,3 +1,5 @@
+#include "test_live_suite.h"
+#include "test_seed_suite.h"
 #include "test_suite.h"
 #include <fat.h>
 #include <gccore.h>
@@ -64,7 +66,18 @@ int main(int argc, char **argv) {
 
     wii_ctx_t wc = {0};
     hm_test_report_t rep;
+    /* Mount before the suites: the live-HAL credential checks use sd: paths. */
+    bool fat_ok = fatInitDefault();
+    uint64_t t0 = wii_now_us(NULL);
     hm_run_phase0_suite(wii_now_us, wii_alloc, wii_free, wii_mem_stats, &wc, &rep);
+    hm_run_seed_suite("sd:", &rep);
+    hm_run_live_suite("sd:", &rep);
+
+    hm_mem_stats_t ms;
+    wii_mem_stats(&wc, &ms);
+    rep.elapsed_us = wii_now_us(NULL) - t0;
+    rep.peak_bytes = ms.peak_bytes;
+    rep.current_bytes = ms.current_bytes;
 
     char line[256];
     snprintf(line, sizeof(line),
@@ -81,7 +94,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     /* Write deterministic result to Dolphin emulated SD card for host verification */
-    if (fatInitDefault()) {
+    if (fat_ok) {
         FILE *f = fopen("sd:/hm_phase0_result.txt", "wb");
         if (f) {
             fputs(line, f);

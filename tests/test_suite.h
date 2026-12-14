@@ -8,7 +8,8 @@
 typedef struct hm_test_report {
     uint32_t passed;
     uint32_t failed;
-    uint64_t parity_hash;  /* Endian-independent FNV-1a digest of all test outputs */
+    uint64_t parity_hash;  /* FNV-1a over check names + pass/fail tags only.
+                            * Repetition digest, not output or coverage proof. */
     uint64_t elapsed_us;
     size_t   peak_bytes;
     size_t   current_bytes;

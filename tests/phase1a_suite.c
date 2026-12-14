@@ -177,6 +177,69 @@ void hm_run_phase1a_suite(int mode,
         check(out, w1 == 0 && w2 == 0 && w3 == 0, "p1a_run1_write_crash_fixture");
         hm_transcript_free(tr, &hal);
         free_fn(plat_ctx, tr);
+
+        /* 5. Torn-tail repair: appending after a partial frame keeps later records */
+        hm_transcript_t *tr2 = (hm_transcript_t *)alloc_fn(plat_ctx, sizeof(hm_transcript_t));
+        hm_transcript_init(tr2, "p1a_repair");
+        int a1 = hm_store_append_msg(tr2, &hal, HM_ROLE_USER, "before tear", NULL, NULL, NULL, 0);
+        int inj = hm_file_store_inject_partial_write(&p->fstore, "p1a_repair",
+                      "p1a_repair-2\t1\t40\tdeadbeefdeadbeef\t{\"role\":");
+        int a2 = hm_store_append_msg(tr2, &hal, HM_ROLE_ASSISTANT, "after tear", NULL, NULL, NULL, 0);
+        hm_transcript_free(tr2, &hal);
+        free_fn(plat_ctx, tr2);
+
+        hm_transcript_t *tr3 = (hm_transcript_t *)alloc_fn(plat_ctx, sizeof(hm_transcript_t));
+        hm_transcript_init(tr3, "p1a_repair");
+        hm_recovery_report_t rep2;
+        int rrc = hm_store_recover(tr3, &hal, &rep2);
+        check(out, a1 == 0 && inj == 0 && a2 == 0, "p1a_run1_torn_tail_appends_ok");
+        check(out, p->fstore.torn_tail_repairs == 1, "p1a_run1_torn_tail_repaired");
+        check(out, rrc == 0 && rep2.replayed_records == 2 && tr3->count == 2 &&
+                   strcmp(tr3->msgs[1].content, "after tear") == 0,
+              "p1a_run1_torn_tail_preserves_later_record");
+        hm_transcript_free(tr3, &hal);
+        free_fn(plat_ctx, tr3);
+    } else if (mode == 3 || mode == 4) {
+        /*
+         * Entropy gate. Mode 3: the operator has provisioned a seed file, so
+         * TLS must complete using the seeded DRBG and consume the file.
+         * Mode 4: no seed file, so the runtime must fail closed before any
+         * ClientHello.
+         */
+        char seed_path[160];
+        snprintf(seed_path, sizeof(seed_path), "%s/hm_seed%s.bin", store_dir,
+                 (mode == 3) ? "" : "_absent");
+        p->tls_cfg.sock = sock;
+        p->tls_cfg.now_us = now_us;
+        p->tls_cfg.clock_ctx = plat_ctx;
+        p->tls_cfg.host = "127.0.0.1";
+        p->tls_cfg.port = 18443;
+        p->tls_cfg.sni_host = "localhost";
+        p->tls_cfg.path = "/v1/chat/completions";
+        p->tls_cfg.ca_pem = ca_pem;
+        p->tls_cfg.ca_pem_len = ca_pem_len;
+        p->tls_cfg.seed_path = seed_path;
+        p->tls_cfg.io_timeout_ms = 5000;
+
+        int rc = hm_http_tls_post_sse(&p->tls_cfg, "{}", 2, NULL, NULL);
+        out->handshake_us = p->tls_cfg.last_handshake_us;
+        if (mode == 3) {
+            check(out, rc == 200, "p1a_entropy_seeded_tls_ok");
+            check(out, p->tls_cfg.last_tls_err == 0 && p->tls_cfg.last_verify_flags == 0,
+                  "p1a_entropy_seeded_chain_verified");
+            FILE *sf = fopen(seed_path, "rb");
+            bool still_there = (sf != NULL);
+            if (sf) fclose(sf);
+            check(out, !still_there, "p1a_entropy_seed_consumed");
+            check(out, p->tls_cfg.last_handshake_us > 0, "p1a_entropy_seeded_handshake_timed");
+        } else {
+            check(out, rc == HM_TLS_ERR_NO_ENTROPY, "p1a_entropy_missing_fail_closed");
+            check(out, p->tls_cfg.last_tls_err == HM_TLS_ERR_NO_ENTROPY,
+                  "p1a_entropy_missing_error_code");
+            check(out, p->tls_cfg.last_handshake_us == 0 &&
+                       p->tls_cfg.last_verify_flags == 0,
+                  "p1a_entropy_missing_no_handshake");
+        }
     } else {
         /* Run 2: Independent process / emulator boot recovery verification */
         hm_transcript_t *tr = (hm_transcript_t *)alloc_fn(plat_ctx, sizeof(hm_transcript_t));

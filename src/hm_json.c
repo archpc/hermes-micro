@@ -178,35 +178,105 @@ int hm_json_arr_get(const hm_jtok_t *toks, int ntoks, int arr_idx, int elem_i) {
     return -1;
 }
 
+static int hm_json_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool hm_json_parse_hex4(const char *js, int pos, int end, unsigned *out_cp) {
+    unsigned cp = 0;
+    if (pos < 0 || pos + 4 > end) return false;
+    for (int k = 0; k < 4; k++) {
+        int hv = hm_json_hex_val(js[pos + k]);
+        if (hv < 0) return false;
+        cp = (cp << 4) | (unsigned)hv;
+    }
+    *out_cp = cp;
+    return true;
+}
+
 int hm_json_unescape(const char *js, const hm_jtok_t *tok, char *out, size_t out_cap) {
-    if (!js || !tok || !out || out_cap == 0) return -1;
-    if (tok->type != HM_J_STRING) return -1;
+    if (!out || out_cap == 0) return -1;
+    if (!js || !tok || tok->type != HM_J_STRING ||
+        tok->start < 0 || tok->end < tok->start) {
+        out[0] = '\0';
+        return -1;
+    }
     size_t w = 0;
     for (int i = tok->start; i < tok->end; i++) {
         char c = js[i];
-        if (c == '\\' && i + 1 < tok->end) {
-            i++;
-            char e = js[i];
-            switch (e) {
-            case '\"': c = '\"'; break;
-            case '\\': c = '\\'; break;
-            case '/':  c = '/';  break;
-            case 'b':  c = '\b'; break;
-            case 'f':  c = '\f'; break;
-            case 'n':  c = '\n'; break;
-            case 'r':  c = '\r'; break;
-            case 't':  c = '\t'; break;
-            default:   c = e;    break;
+        if (c != '\\') {
+            if (w + 1 >= out_cap) goto fail;
+            out[w++] = c;
+            continue;
+        }
+        if (i + 1 >= tok->end) goto fail;
+        char e = js[i + 1];
+        if (e == 'u') {
+            unsigned cp = 0;
+            int adv = 5; /* offset from '\\' to last consumed char (\\uXXXX) */
+            if (!hm_json_parse_hex4(js, i + 2, tok->end, &cp)) goto fail;
+            if (cp == 0) goto fail; /* \\u0000: embedded NUL unsupported (see header) */
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                unsigned lo = 0;
+                if (i + 7 >= tok->end || js[i + 6] != '\\' || js[i + 7] != 'u') goto fail;
+                if (!hm_json_parse_hex4(js, i + 8, tok->end, &lo)) goto fail;
+                if (lo < 0xDC00u || lo > 0xDFFFu) goto fail;
+                cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                adv = 11; /* \\uXXXX\\uXXXX: 12 chars total */
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                goto fail; /* lone low surrogate */
             }
+            unsigned char enc[4];
+            int enc_len = 0;
+            if (cp < 0x80u) {
+                enc_len = 1;
+                enc[0] = (unsigned char)cp;
+            } else if (cp < 0x800u) {
+                enc_len = 2;
+                enc[0] = (unsigned char)(0xC0u | (cp >> 6));
+                enc[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            } else if (cp < 0x10000u) {
+                enc_len = 3;
+                enc[0] = (unsigned char)(0xE0u | (cp >> 12));
+                enc[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                enc[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            } else {
+                enc_len = 4;
+                enc[0] = (unsigned char)(0xF0u | (cp >> 18));
+                enc[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+                enc[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                enc[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            }
+            if (w + (size_t)enc_len >= out_cap) goto fail;
+            memcpy(out + w, enc, (size_t)enc_len);
+            w += (size_t)enc_len;
+            i += adv;
+            continue;
         }
-        if (w + 1 >= out_cap) {
-            out[w] = '\0';
-            return -1;
+        char decoded;
+        switch (e) {
+        case '\"': decoded = '\"'; break;
+        case '\\': decoded = '\\'; break;
+        case '/':  decoded = '/';  break;
+        case 'b':  decoded = '\b'; break;
+        case 'f':  decoded = '\f'; break;
+        case 'n':  decoded = '\n'; break;
+        case 'r':  decoded = '\r'; break;
+        case 't':  decoded = '\t'; break;
+        default:   goto fail;
         }
-        out[w++] = c;
+        if (w + 1 >= out_cap) goto fail;
+        out[w++] = decoded;
+        i++; /* consume the escape letter; loop ++ passes it */
     }
     out[w] = '\0';
     return (int)w;
+fail:
+    out[0] = '\0';
+    return -1;
 }
 
 bool hm_json_get_i64(const char *js, const hm_jtok_t *tok, int64_t *out) {
@@ -226,6 +296,55 @@ bool hm_json_get_i64(const char *js, const hm_jtok_t *tok, int64_t *out) {
     }
     *out = neg ? -val : val;
     return true;
+}
+
+void hm_jw_init(hm_jw_t *w, char *buf, size_t cap) {
+    w->buf = buf;
+    w->cap = cap;
+    w->len = 0;
+    w->overflow = false;
+}
+
+void hm_jw_raw(hm_jw_t *w, const char *s, size_t n) {
+    if (w->buf) {
+        if (w->len + n >= w->cap) w->overflow = true;
+        else memcpy(w->buf + w->len, s, n);
+    }
+    w->len += n;
+}
+
+void hm_jw_lit(hm_jw_t *w, const char *s) { hm_jw_raw(w, s, strlen(s)); }
+
+void hm_jw_esc(hm_jw_t *w, const char *s, size_t n) {
+    size_t esc = hm_json_escape_len(s, n);
+    if (w->buf) {
+        if (w->len + esc >= w->cap) {
+            w->overflow = true;
+        } else if (hm_json_escape(s, n, w->buf + w->len, w->cap - w->len) < 0) {
+            w->overflow = true;
+        }
+    }
+    w->len += esc;
+}
+
+bool hm_jw_finish(hm_jw_t *w) {
+    if (!w->buf) return !w->overflow;
+    if (w->overflow || w->len >= w->cap) {
+        w->overflow = true;
+        return false;
+    }
+    w->buf[w->len] = '\0';
+    return true;
+}
+
+size_t hm_json_escape_len(const char *src, size_t src_len) {
+    if (!src) return 0;
+    size_t w = 0;
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        w += (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') ? 2u : 1u;
+    }
+    return w;
 }
 
 int hm_json_escape(const char *src, size_t src_len, char *out, size_t out_cap) {
