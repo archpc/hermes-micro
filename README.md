@@ -20,6 +20,7 @@ The core runtime assumes no POSIX processes, no virtual memory, no conventional 
 - **Core hardening (P0 completion):**
   - Request serialization advertises the registered tool catalogue and emits assistant `tool_calls` plus `tool_call_id` on tool rows, so a provider can reconstruct a tool exchange. Every JSON document is produced by an exact-size writer; content is never silently truncated to an escape buffer.
   - Oversized requests are rejected in preflight (`HM_TURN_REQUEST_TOO_LARGE`, 8 KiB cap) before any bytes leave the device.
+  - `hm_json_unescape()` decodes `\uXXXX` to UTF-8, including surrogate pairs. Lone or mismatched surrogates, short/non-hex escapes, and `\u0000` (embedded NUL unsupported by a NUL-terminated API) are hard errors, and a malformed escape in a streamed delta fails the turn closed.
   - A turn commits only after a terminal SSE event (`[DONE]`); a truncated stream is rejected, and its tool calls are neither executed nor persisted.
   - The FAT JSONL store terminates a torn tail before appending, so a power loss cannot swallow later records.
   - Live HAL: one-shot per-boot seed provisioning (exactly 32 or 48 bytes), HMAC-DRBG-seeded TLS, an RTC sanity window, an optional socket receive timeout, credential loading with zeroization, and host-side DNS resolution.
@@ -41,19 +42,18 @@ The core runtime assumes no POSIX processes, no virtual memory, no conventional 
 - **Broadway Entropy (Manual Provisioning Milestone):** Stock IOS58 does **not** expose Starlet's `IOSC_GenerateRand` syscall to Broadway PPC userland, `libogc 3.2.1` exports no `getentropy` symbol, and Broadway (PowerPC 750CL) has no hardware TRNG instruction. Timer jitter alone is cryptographically insufficient for TLS ephemeral keys. The runtime therefore consumes a **one-shot per-boot seed file** (`hm_seed.c`): exactly 32 or 48 bytes of operator-supplied CSPRNG material, validated, copied, and removed; the TLS DRBG is an HMAC-DRBG seeded from those bytes. Missing, empty, oversized, short, or already-consumed input fails closed with `HM_TLS_ERR_NO_ENTROPY` before any ClientHello. macOS host builds without a seed use the kernel CSPRNG (`arc4random_buf()`). The loopback regression build (`-DHM_ALLOW_UNSAFE_TEST_ENTROPY`) is test-only and is not a live-transport claim. Seed reuse, restored SD images, and whole-device rollback are outside this milestone's security claim. A clock outside 2026-01-01..2099-12-31 fails closed with `HM_TLS_ERR_BAD_CLOCK`.
 - **Dolphin vs Physical Wii Hardware:** Dolphin HLEs `/dev/net/ip/top` over host loopback sockets (sub-ms RTT) and approximates 750CL timing via JIT. Physical Wii hardware over BCM4318 802.11g Wi-Fi will add real network RTT (~40-150 ms per round trip) and physical bus/cache latency.
 - **Request cap and compaction:** the runtime preflights the request against an 8 KiB cap and fails closed with `HM_TURN_REQUEST_TOO_LARGE`; compaction currently does not construct a smaller request, so a long transcript ends the turn instead of being compacted. Growing the cap or implementing compaction is separate work.
-- **JSON unescape scope:** `hm_json_unescape()` decodes the standard short escapes but not `\uXXXX`. Provider output containing `\u` sequences is persisted with the escape text rather than the character. This is known and unfixed.
 - **File Store Atomicity:** `hm_store_file.c` uses `fopen("ab")` + `fflush` + `fclose` with per-line length and 64-bit FNV-1a integrity framing so truncated trailing writes are detected and skipped on replay; it does not assume POSIX `fsync`/atomic directory rename on FAT32 SD.
 
 ## Cross-Platform Assertion Repetition & Measured Resource Consumption
 
-### Phase 0 (125 Deterministic Offline Checks)
+### Phase 0 (136 Deterministic Offline Checks)
 
-Includes the core suite (61), one-shot seed provisioning (50), and live-HAL credential handling (7).
+Includes the core suite (80, of which 11 are `\uXXXX` decoding checks), one-shot seed provisioning (49 executed; the suite declares 50 names and skips its NULL-tmp_dir guard), and live-HAL credential handling (7).
 
 | Platform | Result | Assertion Repetition Digest (FNV-1a 64) | Time | Peak Heap | Leaked | Binary Footprint |
 |---|---|---|---|---:|---:|---|
-| Host (macOS arm64) | `125 / 125` | `0x8c61c1a288dfac60` | `~2.3 ms` | `41,033 B` | `0 B` | `__TEXT 49,152 B` |
-| Wii Broadway (IOS58, Dolphin) | `125 / 125` | `0x8c61c1a288dfac60` | `~22 ms` | `40,973 B` | `0 B` | `.dol 387,744 B` (`.text 302,954 + .data 84,444 + .bss 263,872 = 651,270 B` incl. `libogc`/`libfat`/`newlib`) |
+| Host (macOS arm64) | `136 / 136` | `0x26311146a6390ec8` | `~2-3 ms` | `41,033 B` | `0 B` | `__TEXT 65,536 B` |
+| Wii Broadway (IOS58, Dolphin) | `136 / 136` | `0x26311146a6390ec8` | `~22 ms` | `40,973 B` | `0 B` | `.dol 390,880 B` (`.text 305,298 + .data 85,284 + .bss 301,984 = 692,566 B` incl. `libogc`/`libfat`/`newlib`) |
 
 The Wii `.bss` includes file-scope test fixtures (mock store records, request log, JSON token scratch) sized for the long-content and overflow regressions; it is not part of a production image.
 
