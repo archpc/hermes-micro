@@ -11,15 +11,22 @@
 
 /* ---- Deterministic in-memory mock store & transport ---- */
 
-#define MOCK_MAX_RECS 16
+#define MOCK_MAX_RECS 8
+#define MOCK_REC_PAYLOAD 8192
+#define MOCK_REQ_LOG 2
+#define MOCK_REQ_SIZE 8192
 
 typedef struct mock_rec {
     char             session_id[64];
     char             uid[48];
     hm_record_kind_t kind;
-    char             payload[1024];
+    char             payload[MOCK_REC_PAYLOAD];
     size_t           payload_len;
 } mock_rec_t;
+
+/* File-scope: the suite is single-threaded and the Wii stack is small. */
+static mock_rec_t g_recs[MOCK_MAX_RECS];
+static hm_jtok_t g_toks[512];
 
 typedef struct mock_env {
     void *plat_ctx;
@@ -28,10 +35,13 @@ typedef struct mock_env {
     void  (*free_fn)(void *, void *);
     void  (*mem_stats_fn)(void *, hm_mem_stats_t *);
 
-    mock_rec_t recs[MOCK_MAX_RECS];
     size_t     rec_count;
     int        fail_append_on_call; /* 1-based; 0 = never fail */
     int        append_calls;
+
+    char       req_log[MOCK_REQ_LOG][MOCK_REQ_SIZE];
+    size_t     req_log_len[MOCK_REQ_LOG];
+    int        transport_calls;
     int        fail_alloc_on_call;  /* 1-based; 0 = never fail */
     int        alloc_calls;
 
@@ -69,8 +79,8 @@ static int m_store_append(void *ctx, const char *sid, const char *uid,
     if (e->fail_append_on_call > 0 && e->append_calls == e->fail_append_on_call) {
         return -1;
     }
-    if (e->rec_count >= MOCK_MAX_RECS || len >= sizeof(e->recs[0].payload)) return -1;
-    mock_rec_t *r = &e->recs[e->rec_count++];
+    if (e->rec_count >= MOCK_MAX_RECS || len >= sizeof(g_recs[0].payload)) return -1;
+    mock_rec_t *r = &g_recs[e->rec_count++];
     snprintf(r->session_id, sizeof(r->session_id), "%s", sid);
     snprintf(r->uid, sizeof(r->uid), "%s", uid);
     r->kind = kind;
@@ -85,9 +95,9 @@ static int m_store_replay(void *ctx, const char *sid,
                           void *cb_ctx) {
     mock_env_t *e = (mock_env_t *)ctx;
     for (size_t i = 0; i < e->rec_count; i++) {
-        if (strcmp(e->recs[i].session_id, sid) == 0) {
-            int rc = cb(cb_ctx, e->recs[i].uid, e->recs[i].kind,
-                        e->recs[i].payload, e->recs[i].payload_len);
+        if (strcmp(g_recs[i].session_id, sid) == 0) {
+            int rc = cb(cb_ctx, g_recs[i].uid, g_recs[i].kind,
+                        g_recs[i].payload, g_recs[i].payload_len);
             if (rc != 0) return rc;
         }
     }
@@ -96,9 +106,15 @@ static int m_store_replay(void *ctx, const char *sid,
 
 static int m_transport_stream(void *ctx, const char *req, size_t req_len,
                               hm_sse_feed_fn feed, void *feed_ctx) {
-    (void)req;
-    (void)req_len;
     mock_env_t *e = (mock_env_t *)ctx;
+    int slot = e->transport_calls;
+    if (slot < MOCK_REQ_LOG) {
+        size_t n = (req_len < MOCK_REQ_SIZE - 1) ? req_len : MOCK_REQ_SIZE - 1;
+        memcpy(e->req_log[slot], req, n);
+        e->req_log[slot][n] = '\0';
+        e->req_log_len[slot] = n;
+    }
+    e->transport_calls++;
     const char *script = e->sse_scripts[e->sse_script_idx++];
     if (!script) return 500;
     /* Feed in tiny 19-byte chunks to stress incremental SSE framing */
@@ -146,6 +162,7 @@ static void record_check(hm_test_report_t *rep, bool cond, const char *name) {
         rep->passed++;
     } else {
         rep->failed++;
+        printf("FAIL_CHECK=%s\n", name);
         if (rep->first_failure[0] == '\0') {
             snprintf(rep->first_failure, sizeof(rep->first_failure), "%s", name);
         }
@@ -512,6 +529,162 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
         record_check(out, hm_deleg_consume_group(&dm, "grpC", notice,
                                                  sizeof(notice)) == 0,
                      "t8_no_double_delivery");
+    }
+
+    /* ---- Test 7: request serialization (tool catalogue, tool_calls, tool ids) ---- */
+    {
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+        env.sse_scripts[0] =
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"42}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        env.sse_scripts[1] =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Answer: 42\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_runtime_t rt;
+        hm_runtime_init(&rt, &hal, "sess7", "openrouter/test", "You are Hermes/u.");
+
+        hm_tool_def_t td_echo = {
+            "echo", "echo tool",
+            "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}",
+            mock_echo_tool, &env, false, false
+        };
+        hm_tool_def_t td_read = {
+            "read_file", "read a file",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+            mock_echo_tool, &env, false, false
+        };
+        hm_runtime_register_tool(&rt, &td_echo);
+        hm_runtime_register_tool(&rt, &td_read);
+
+        char final_buf[128];
+        hm_turn_status_t st = hm_runtime_run_turn(&rt, "compute x", final_buf, sizeof(final_buf));
+
+        record_check(out, st == HM_TURN_OK && env.transport_calls == 2, "t7_two_requests_ok");
+        const char *r0 = env.req_log[0];
+        const char *r1 = env.req_log[1];
+
+        record_check(out,
+                     strstr(r0, "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"echo\",\"description\":\"echo tool\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"read_file\"") != NULL,
+                     "t7_tools_advertised");
+        record_check(out, strstr(r0, "\"tool_calls\"") == NULL, "t7_first_request_has_no_tool_calls");
+        record_check(out,
+                     strstr(r1, "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"x\\\":42}\"}}]") != NULL,
+                     "t7_assistant_tool_calls_serialized");
+        record_check(out,
+                     strstr(r1, "\"role\":\"tool\",\"content\":\"{\\\"echo\\\":{\\\"x\\\":42}}\",\"tool_call_id\":\"call_1\"") != NULL,
+                     "t7_tool_result_ids_serialized");
+
+        int n0 = hm_json_parse(r0, strlen(r0), g_toks, 512);
+        int n1 = hm_json_parse(r1, strlen(r1), g_toks, 512);
+        record_check(out, n0 > 0 && n1 > 0, "t7_requests_are_valid_json");
+
+        /* Provider-visible shape: messages[1] is the assistant tool-call row. */
+        int msgs = hm_json_obj_get(r1, g_toks, n1, 0, "messages");
+        int a1 = hm_json_arr_get(g_toks, n1, msgs, 2);
+        int tc1 = hm_json_obj_get(r1, g_toks, n1, a1, "tool_calls");
+        record_check(out, msgs >= 0 && a1 >= 0 && tc1 >= 0 && g_toks[tc1].size == 1,
+                     "t7_assistant_row_shape");
+
+        hm_runtime_free(&rt);
+    }
+
+    /* ---- Test 8: escaping and long-content persistence/replay fidelity ---- */
+    {
+        static char long_content[3000];
+        memset(long_content, 'k', sizeof(long_content));
+
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+
+        hm_transcript_t t_long;
+        hm_transcript_init(&t_long, "sess8");
+        int rc = hm_store_append_msg(&t_long, &hal, HM_ROLE_USER, long_content,
+                                     NULL, NULL, NULL, 0);
+        record_check(out, rc == 0, "t8_long_content_append");
+        hm_transcript_free(&t_long, &hal);
+
+        hm_transcript_t t_replay;
+        hm_transcript_init(&t_replay, "sess8");
+        hm_recovery_report_t rep;
+        rc = hm_store_recover(&t_replay, &hal, &rep);
+        record_check(out,
+                     rc == 0 && t_replay.count == 1 &&
+                         t_replay.msgs[0].content_len == sizeof(long_content) &&
+                         memcmp(t_replay.msgs[0].content, long_content, sizeof(long_content)) == 0,
+                     "t8_replay_long_content_fidelity");
+        hm_transcript_free(&t_replay, &hal);
+
+        /* Escaped request content must round-trip through the JSON parser. */
+        const char *tricky = "quote \" backslash \\ newline \n tab \t end";
+        env.sse_scripts[0] =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+
+        hm_runtime_t rt;
+        hm_runtime_init(&rt, &hal, "sess8b", "openrouter/test", "");
+        char final_buf[64];
+        hm_turn_status_t st = hm_runtime_run_turn(&rt, tricky, final_buf, sizeof(final_buf));
+
+        const char *r0 = env.req_log[0];
+        int n = hm_json_parse(r0, strlen(r0), g_toks, 512);
+        int msgs = hm_json_obj_get(r0, g_toks, n, 0, "messages");
+        int m0 = hm_json_arr_get(g_toks, n, msgs, 0);
+        int content_tok = hm_json_obj_get(r0, g_toks, n, m0, "content");
+        char unescaped[128];
+        int ulen = (content_tok >= 0) ? hm_json_unescape(r0, &g_toks[content_tok], unescaped, sizeof(unescaped)) : -1;
+
+        record_check(out,
+                     st == HM_TURN_OK && n > 0 && ulen == (int)strlen(tricky) &&
+                         strcmp(unescaped, tricky) == 0,
+                     "t8_escaped_request_round_trip");
+        record_check(out, strstr(r0, "\\n") != NULL && strstr(r0, "\\\"") != NULL,
+                     "t8_control_and_quote_escapes_present");
+        hm_runtime_free(&rt);
+    }
+
+    /* ---- Test 9: oversized request is rejected in preflight, nothing sent ---- */
+    {
+        static char fat_content[4200];
+        memset(fat_content, 'z', sizeof(fat_content));
+
+        mock_env_t env;
+        memset(&env, 0, sizeof(env));
+        env.plat_ctx = plat_ctx;
+        env.now_us = now_us; env.alloc_fn = alloc_fn;
+        env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+
+        hm_hal_t hal;
+        init_hal(&hal, &env);
+        hm_runtime_t rt;
+        hm_runtime_init(&rt, &hal, "sess9", "openrouter/test", "");
+        hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, fat_content, NULL, NULL, NULL, 0);
+        hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_ASSISTANT, fat_content, NULL, NULL, NULL, 0);
+
+        char final_buf[64];
+        hm_turn_status_t st = hm_runtime_run_turn(&rt, "short prompt", final_buf, sizeof(final_buf));
+
+        record_check(out, st == HM_TURN_REQUEST_TOO_LARGE, "t9_overflow_status");
+        record_check(out, env.transport_calls == 0, "t9_no_transport_on_overflow");
+        record_check(out, rt.transcript.count == 3 &&
+                          rt.transcript.msgs[rt.transcript.count - 1].role == HM_ROLE_USER,
+                     "t9_no_assistant_row_on_overflow");
+        record_check(out, rt.usage.grand_total == 0, "t9_no_usage_on_overflow");
+        hm_runtime_free(&rt);
     }
 
     out->elapsed_us = now_us(plat_ctx) - t0;

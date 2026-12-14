@@ -228,6 +228,55 @@ bool hm_json_get_i64(const char *js, const hm_jtok_t *tok, int64_t *out) {
     return true;
 }
 
+void hm_jw_init(hm_jw_t *w, char *buf, size_t cap) {
+    w->buf = buf;
+    w->cap = cap;
+    w->len = 0;
+    w->overflow = false;
+}
+
+void hm_jw_raw(hm_jw_t *w, const char *s, size_t n) {
+    if (w->buf) {
+        if (w->len + n >= w->cap) w->overflow = true;
+        else memcpy(w->buf + w->len, s, n);
+    }
+    w->len += n;
+}
+
+void hm_jw_lit(hm_jw_t *w, const char *s) { hm_jw_raw(w, s, strlen(s)); }
+
+void hm_jw_esc(hm_jw_t *w, const char *s, size_t n) {
+    size_t esc = hm_json_escape_len(s, n);
+    if (w->buf) {
+        if (w->len + esc >= w->cap) {
+            w->overflow = true;
+        } else if (hm_json_escape(s, n, w->buf + w->len, w->cap - w->len) < 0) {
+            w->overflow = true;
+        }
+    }
+    w->len += esc;
+}
+
+bool hm_jw_finish(hm_jw_t *w) {
+    if (!w->buf) return !w->overflow;
+    if (w->overflow || w->len >= w->cap) {
+        w->overflow = true;
+        return false;
+    }
+    w->buf[w->len] = '\0';
+    return true;
+}
+
+size_t hm_json_escape_len(const char *src, size_t src_len) {
+    if (!src) return 0;
+    size_t w = 0;
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        w += (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') ? 2u : 1u;
+    }
+    return w;
+}
+
 int hm_json_escape(const char *src, size_t src_len, char *out, size_t out_cap) {
     if (!out || out_cap == 0) return -1;
     size_t w = 0;

@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 #define HM_MAX_TOOLS 16
+#define HM_REQUEST_MAX_BYTES 8192u
 
 typedef int (*hm_tool_fn)(void *tool_ctx,
                           const char *args_json,
@@ -56,7 +57,8 @@ typedef enum hm_turn_status {
     HM_TURN_STORE_ERROR   = 1, /* persist-before-execute failure aborted turn */
     HM_TURN_TRANSPORT_ERR = 2,
     HM_TURN_BUDGET_LIMIT  = 3,
-    HM_TURN_INTERRUPTED   = 4
+    HM_TURN_INTERRUPTED   = 4,
+    HM_TURN_REQUEST_TOO_LARGE = 5 /* preflight rejected an oversized request */
 } hm_turn_status_t;
 
 void hm_runtime_init(hm_runtime_t *rt,

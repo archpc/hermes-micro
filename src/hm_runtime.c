@@ -1,6 +1,7 @@
 #include "hm_runtime.h"
 #include "hm_json.h"
 #include "hm_sse.h"
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -66,40 +67,107 @@ static int on_transport_chunk(void *ctx, const char *chunk, size_t len) {
     return hm_sse_feed((hm_sse_parser_t *)ctx, chunk, len);
 }
 
+static const char *role_name(hm_role_t r) {
+    switch (r) {
+    case HM_ROLE_SYSTEM:    return "system";
+    case HM_ROLE_USER:      return "user";
+    case HM_ROLE_ASSISTANT: return "assistant";
+    case HM_ROLE_TOOL:      return "tool";
+    default:                return "user";
+    }
+}
+
+static void jw_msg(hm_jw_t *w, const hm_msg_t *m) {
+    hm_jw_lit(w, "{\"role\":\"");
+    hm_jw_lit(w, role_name(m->role));
+    hm_jw_lit(w, "\",\"content\":\"");
+    hm_jw_esc(w, m->content ? m->content : "", m->content_len);
+    hm_jw_lit(w, "\"");
+
+    if (m->role == HM_ROLE_ASSISTANT && m->tool_call_count > 0) {
+        hm_jw_lit(w, ",\"tool_calls\":[");
+        bool first = true;
+        for (size_t i = 0; i < m->tool_call_count; i++) {
+            const hm_sse_tool_call_t *tc = &m->tool_calls[i];
+            if (!tc->active) continue;
+            if (!first) hm_jw_lit(w, ",");
+            first = false;
+            hm_jw_lit(w, "{\"id\":\"");
+            hm_jw_esc(w, tc->id, strlen(tc->id));
+            hm_jw_lit(w, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+            hm_jw_esc(w, tc->name, strlen(tc->name));
+            hm_jw_lit(w, "\",\"arguments\":\"");
+            hm_jw_esc(w, tc->arguments, tc->args_len);
+            hm_jw_lit(w, "\"}}");
+        }
+        hm_jw_lit(w, "]");
+    }
+
+    if (m->role == HM_ROLE_TOOL && m->tool_call_id[0]) {
+        hm_jw_lit(w, ",\"tool_call_id\":\"");
+        hm_jw_esc(w, m->tool_call_id, strlen(m->tool_call_id));
+        hm_jw_lit(w, "\"");
+    }
+
+    hm_jw_lit(w, "}");
+}
+
+/* Advertise the registered tool catalogue (name, description, raw JSON schema). */
+static void jw_tools(hm_jw_t *w, const hm_runtime_t *rt) {
+    if (rt->tool_count == 0) return;
+    hm_jw_lit(w, ",\"tools\":[");
+    for (size_t i = 0; i < rt->tool_count; i++) {
+        const hm_tool_def_t *t = &rt->tools[i];
+        if (i > 0) hm_jw_lit(w, ",");
+        hm_jw_lit(w, "{\"type\":\"function\",\"function\":{\"name\":\"");
+        hm_jw_esc(w, t->name, strlen(t->name));
+        hm_jw_lit(w, "\",\"description\":\"");
+        hm_jw_esc(w, t->description ? t->description : "",
+               t->description ? strlen(t->description) : 0);
+        hm_jw_lit(w, "\",\"parameters\":");
+        const char *schema = (t->params_schema_json && t->params_schema_json[0])
+                                 ? t->params_schema_json : "{}";
+        hm_jw_raw(w, schema, strlen(schema));
+        hm_jw_lit(w, "}}");
+    }
+    hm_jw_lit(w, "]");
+}
+
+/*
+ * Serialize the request. With buf == NULL this is an exact sizing pass.
+ * Returns the byte length excluding the NUL, or -1 if the buffer is too small
+ * (or the size does not fit in int). No content is ever silently truncated.
+ */
 static int build_request_json(const hm_runtime_t *rt, char *buf, size_t cap) {
-    int n = snprintf(buf, cap, "{\"model\":\"%s\",\"stream\":true,\"messages\":[", rt->model);
-    if (n < 0 || (size_t)n >= cap) return -1;
-    size_t w = (size_t)n;
+    hm_jw_t w;
+    hm_jw_init(&w, buf, cap);
+
+    hm_jw_lit(&w, "{\"model\":\"");
+    hm_jw_esc(&w, rt->model, strlen(rt->model));
+    hm_jw_lit(&w, "\",\"stream\":true,\"messages\":[");
 
     bool first = true;
     if (rt->system_prompt[0]) {
-        char esc[1024];
-        hm_json_escape(rt->system_prompt, strlen(rt->system_prompt), esc, sizeof(esc));
-        int k = snprintf(buf + w, cap - w, "{\"role\":\"system\",\"content\":\"%s\"}", esc);
-        if (k < 0 || w + (size_t)k >= cap) return -1;
-        w += (size_t)k;
+        hm_msg_t sys;
+        memset(&sys, 0, sizeof(sys));
+        sys.role = HM_ROLE_SYSTEM;
+        sys.content = (char *)rt->system_prompt;
+        sys.content_len = strlen(rt->system_prompt);
+        jw_msg(&w, &sys);
         first = false;
     }
-
     for (size_t i = 0; i < rt->transcript.count; i++) {
-        const hm_msg_t *m = &rt->transcript.msgs[i];
-        const char *role = (m->role == HM_ROLE_USER) ? "user" :
-                           (m->role == HM_ROLE_ASSISTANT) ? "assistant" :
-                           (m->role == HM_ROLE_TOOL) ? "tool" : "system";
-        char esc[1024];
-        hm_json_escape(m->content ? m->content : "", m->content_len, esc, sizeof(esc));
-        int k = snprintf(buf + w, cap - w, "%s{\"role\":\"%s\",\"content\":\"%s\"}",
-                         first ? "" : ",", role, esc);
-        if (k < 0 || w + (size_t)k >= cap) return -1;
-        w += (size_t)k;
+        if (!first) hm_jw_lit(&w, ",");
+        jw_msg(&w, &rt->transcript.msgs[i]);
         first = false;
     }
+    hm_jw_lit(&w, "]");
+    jw_tools(&w, rt);
+    hm_jw_lit(&w, "}");
 
-    if (w + 3 >= cap) return -1;
-    buf[w++] = ']';
-    buf[w++] = '}';
-    buf[w] = '\0';
-    return (int)w;
+    if (w.len > (size_t)INT_MAX) return -1;
+    if (buf && !hm_jw_finish(&w)) return -1;
+    return (int)w.len;
 }
 
 hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
@@ -130,14 +198,19 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
             rt->anchor.valid = false;
         }
 
-        char *req_buf = (char *)rt->hal->alloc(rt->hal->ctx, 8192);
+        /* Exact preflight: reject an oversized request before sending anything. */
+        int req_need = build_request_json(rt, NULL, 0);
+        if (req_need < 0) return HM_TURN_TRANSPORT_ERR;
+        if ((size_t)req_need + 1 > HM_REQUEST_MAX_BYTES) return HM_TURN_REQUEST_TOO_LARGE;
+
+        char *req_buf = (char *)rt->hal->alloc(rt->hal->ctx, (size_t)req_need + 1);
         hm_sse_parser_t *sse = (hm_sse_parser_t *)rt->hal->alloc(rt->hal->ctx, sizeof(hm_sse_parser_t));
         if (!req_buf || !sse) {
             if (req_buf) rt->hal->free(rt->hal->ctx, req_buf);
             if (sse) rt->hal->free(rt->hal->ctx, sse);
             return HM_TURN_TRANSPORT_ERR;
         }
-        int req_len = build_request_json(rt, req_buf, 8192);
+        int req_len = build_request_json(rt, req_buf, (size_t)req_need + 1);
         if (req_len < 0) {
             rt->hal->free(rt->hal->ctx, req_buf);
             rt->hal->free(rt->hal->ctx, sse);

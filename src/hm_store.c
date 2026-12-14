@@ -1,6 +1,7 @@
 #include "hm_store.h"
 #include "hm_acct.h"
 #include "hm_json.h"
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -65,52 +66,41 @@ static void ensure_slot(hm_transcript_t *t, const hm_hal_t *hal) {
     memset(&t->msgs[t->count], 0, sizeof(hm_msg_t));
 }
 
-static int serialize_msg_record(char *buf, size_t cap,
+static void serialize_msg_record(hm_jw_t *w,
                                 hm_role_t role,
                                 const char *content,
                                 const char *tool_call_id,
                                 const char *tool_name,
                                 const hm_sse_tool_call_t *tool_calls,
                                 size_t tool_call_count) {
-    char esc_content[2048];
     const char *c = content ? content : "";
-    if (hm_json_escape(c, strlen(c), esc_content, sizeof(esc_content)) < 0) {
-        esc_content[0] = '\0';
-    }
-
-    int n = snprintf(buf, cap,
-                     "{\"role\":\"%s\",\"content\":\"%s\",\"tool_call_id\":\"%s\",\"tool_name\":\"%s\",\"tool_calls\":[",
-                     role_to_str(role),
-                     esc_content,
-                     tool_call_id ? tool_call_id : "",
-                     tool_name ? tool_name : "");
-    if (n < 0 || (size_t)n >= cap) return -1;
-    size_t w = (size_t)n;
+    hm_jw_lit(w, "{\"role\":\"");
+    hm_jw_lit(w, role_to_str(role));
+    hm_jw_lit(w, "\",\"content\":\"");
+    hm_jw_esc(w, c, strlen(c));
+    hm_jw_lit(w, "\",\"tool_call_id\":\"");
+    hm_jw_esc(w, tool_call_id ? tool_call_id : "",
+              tool_call_id ? strlen(tool_call_id) : 0);
+    hm_jw_lit(w, "\",\"tool_name\":\"");
+    hm_jw_esc(w, tool_name ? tool_name : "",
+              tool_name ? strlen(tool_name) : 0);
+    hm_jw_lit(w, "\",\"tool_calls\":[");
 
     bool first = true;
     for (size_t i = 0; i < tool_call_count && i < HM_MAX_TOOL_CALLS; i++) {
         if (!tool_calls[i].active) continue;
-        char esc_args[1024];
-        if (hm_json_escape(tool_calls[i].arguments, tool_calls[i].args_len,
-                           esc_args, sizeof(esc_args)) < 0) {
-            esc_args[0] = '\0';
-        }
-        int k = snprintf(buf + w, cap - w,
-                         "%s{\"id\":\"%s\",\"name\":\"%s\",\"arguments\":\"%s\"}",
-                         first ? "" : ",",
-                         tool_calls[i].id,
-                         tool_calls[i].name,
-                         esc_args);
-        if (k < 0 || w + (size_t)k >= cap) return -1;
-        w += (size_t)k;
+        if (!first) hm_jw_lit(w, ",");
         first = false;
+        hm_jw_lit(w, "{\"id\":\"");
+        hm_jw_esc(w, tool_calls[i].id, strlen(tool_calls[i].id));
+        hm_jw_lit(w, "\",\"name\":\"");
+        hm_jw_esc(w, tool_calls[i].name, strlen(tool_calls[i].name));
+        hm_jw_lit(w, "\",\"arguments\":\"");
+        hm_jw_esc(w, tool_calls[i].arguments, tool_calls[i].args_len);
+        hm_jw_lit(w, "\"}");
     }
 
-    if (w + 3 >= cap) return -1;
-    buf[w++] = ']';
-    buf[w++] = '}';
-    buf[w] = '\0';
-    return (int)w;
+    hm_jw_lit(w, "]}");
 }
 
 int hm_store_append_msg(hm_transcript_t *t,
@@ -127,11 +117,23 @@ int hm_store_append_msg(hm_transcript_t *t,
     char uid[48];
     snprintf(uid, sizeof(uid), "%.32s-%u", t->session_id, (unsigned)t->next_seq);
 
-    char rec[4096];
-    int rec_len = serialize_msg_record(rec, sizeof(rec), role, content,
-                                       tool_call_id, tool_name,
-                                       tool_calls, tool_call_count);
-    if (rec_len < 0) return -1;
+    /* Exact-size record: size, allocate, serialize. Never truncate silently. */
+    hm_jw_t w;
+    hm_jw_init(&w, NULL, 0);
+    serialize_msg_record(&w, role, content, tool_call_id, tool_name,
+                         tool_calls, tool_call_count);
+    if (w.overflow || w.len > (size_t)INT_MAX) return -1;
+
+    size_t rec_len = w.len;
+    char *rec = (char *)hal->alloc(hal->ctx, rec_len + 1);
+    if (!rec) return -1;
+    hm_jw_init(&w, rec, rec_len + 1);
+    serialize_msg_record(&w, role, content, tool_call_id, tool_name,
+                         tool_calls, tool_call_count);
+    if (!hm_jw_finish(&w)) {
+        hal->free(hal->ctx, rec);
+        return -1;
+    }
 
     /*
      * Stage all fallible allocations before the durable commit. Once the
@@ -152,7 +154,10 @@ int hm_store_append_msg(hm_transcript_t *t,
     }
 
     char *staged_content = (char *)hal->alloc(hal->ctx, clen + 1);
-    if (!staged_content) return -1;
+    if (!staged_content) {
+        hal->free(hal->ctx, rec);
+        return -1;
+    }
     memcpy(staged_content, c, clen + 1);
 
     hm_sse_tool_call_t *staged_tool_calls = NULL;
@@ -161,6 +166,7 @@ int hm_store_append_msg(hm_transcript_t *t,
             hal->ctx, active_tcs * sizeof(hm_sse_tool_call_t));
         if (!staged_tool_calls) {
             hal->free(hal->ctx, staged_content);
+            hal->free(hal->ctx, rec);
             return -1;
         }
         size_t tc_out = 0;
@@ -172,7 +178,8 @@ int hm_store_append_msg(hm_transcript_t *t,
 
     /* DURABILITY INVARIANT: commit to store BEFORE mutating in-memory transcript */
     int rc = hal->store_append(hal->ctx, t->session_id, uid, HM_REC_MESSAGE,
-                               rec, (size_t)rec_len);
+                               rec, rec_len);
+    hal->free(hal->ctx, rec);
     if (rc != 0) {
         hal->free(hal->ctx, staged_content);
         if (staged_tool_calls) hal->free(hal->ctx, staged_tool_calls);
@@ -226,12 +233,18 @@ static int on_replay_record(void *cb_ctx,
     }
 
     k = hm_json_obj_get(payload, toks, n, 0, "content");
-    if (k >= 0 && hm_json_unescape(payload, &toks[k], tmp, sizeof(tmp)) >= 0) {
-        size_t len = strlen(tmp);
-        m->content = (char *)rc->hal->alloc(rc->hal->ctx, len + 1);
-        if (m->content) {
-            memcpy(m->content, tmp, len + 1);
-            m->content_len = len;
+    if (k >= 0 && toks[k].type == HM_J_STRING) {
+        /* Size from the token span: replay must not truncate long content. */
+        size_t raw = (size_t)(toks[k].end - toks[k].start);
+        char *buf = (char *)rc->hal->alloc(rc->hal->ctx, raw + 1);
+        if (buf) {
+            int wlen = hm_json_unescape(payload, &toks[k], buf, raw + 1);
+            if (wlen >= 0) {
+                m->content = buf;
+                m->content_len = (size_t)wlen;
+            } else {
+                rc->hal->free(rc->hal->ctx, buf);
+            }
         }
     }
 
