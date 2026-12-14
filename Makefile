@@ -1,5 +1,7 @@
 # Reproducible Wii cross-build image: source-built devkitPPC r51 on Void Linux
-# glibc (arm64), pinned locally as devkitppc-void@sha256:535c7a4402ac22978a136e12e6d38d751a8a6abe4dafacf73478db7a0ebcdd32.
+# glibc (arm64). OCI index digest sha256:535c7a4402ac22978a136e12e6d38d751a8a6abe4dafacf73478db7a0ebcdd32
+# (the local image id); platform manifest digest sha256:16e8a4c1410b066224033664317c1363c0ab23f26a2d5835929c319501477a05
+# (the digest cited by the toolchain artifact README). Same image, two levels.
 # The official devkitpro/devkitppc image remains the reference/rollback target:
 #   docker.io/devkitpro/devkitppc@sha256:04bab308c032848c1ca5a09c02b4aaa4d505efd7996aab05b9a4eb15231b2868
 WII_IMAGE ?= devkitppc-void:baseline
