@@ -8,7 +8,7 @@ The core runtime assumes no POSIX processes, no virtual memory, no conventional 
 
 - **Target reference platform:** Nintendo Wii Broadway (729 MHz PowerPC 750CL, 32-bit big-endian, 24 MiB MEM1 + 64 MiB MEM2 with ~76-80 MiB usable under stock IOS58).
 - **Provisional working-memory target:** 8 MiB for the agent core (subject to measurement and revision).
-- **Build environment vs target execution:** Apple `container` (`1.7.1`) with the pinned ARM64 `devkitpro/devkitppc` OCI image is strictly the **cross-compilation build environment**. Target execution is native Wii `.dol` binaries running under stock IOS58 (tested in native macOS `Dolphin 2609b` and portable to physical Wii hardware).
+- **Build environment vs target execution:** Apple `container` with the pinned ARM64 `devkitppc-void:baseline` OCI image is strictly the **cross-compilation build environment**. The target is a Wii `.dol` binary for stock IOS58. Execution has been tested in native macOS Dolphin, not on a physical Wii.
 - **Narrow HAL (`include/hm_hal.h`):** Core logic calls only explicit platform callbacks (`now_us`, `alloc`/`free`/`mem_stats`, `store_append`/`store_replay`, `transport_stream`, `approval_prompt`, `emit_event`).
 
 ## Status: Implemented & Verified vs Planned
@@ -75,7 +75,30 @@ Assertion-repetition digest: FNV-1a over check names and pass/fail tags only. It
 
 Total Wii working memory for the Phase 1A image (static + ~128 KiB `libogc` stack + ~92 KiB peak heap) is ~1.0 MiB (~13% of the provisional 8 MiB target).
 
+## Fresh-workspace regression harness
+
+For the full host and Dolphin regression, run from a committed checkout. The harness archives the chosen Git commit, refuses to use uncommitted harness code, creates a new workspace and virtual FAT32 SD cards, and leaves the checkout and real Dolphin profile untouched. It records the commands, wall times, identities, digests, emulator logs, SD results and suite measurements in `report.json` and `SUMMARY.md`.
+
+Prerequisites: macOS with `git`, `bash`, `ar`, `tar` (with bzip2 support), Python 3.9+, a C compiler, OpenSSL-compatible CLI, Apple `container` with the pinned `devkitppc-void:baseline` image already loaded, and Dolphin 2609b at `/Applications/Dolphin.app/Contents/MacOS/Dolphin` (`curl` is only needed for `--fetch-mbedtls`). Ports `127.0.0.1:18443` and `:18444` must be free. The output directory must not already exist. Each run generates short-lived fixture certificates and must complete while they are valid.
+
+```sh
+# Download only the pinned upstream source archive once, or supply an existing copy.
+curl -fL -o /path/to/mbedtls-3.6.8.tar.bz2 \
+  https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2
+python3 tests/run_regression.py \
+  --mbedtls-tarball /path/to/mbedtls-3.6.8.tar.bz2 \
+  --verify-rebuild-kit --out-dir /path/to/new-run-directory
+```
+
+The harness checks the archive SHA-256 `bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b`; `--fetch-mbedtls` is an explicit online alternative. `--mbedtls-dir` accepts an existing source tree but cannot verify the original archive, so the report marks that provenance gap. No Wii cross-build container has network access. The server is a run-specific loopback fixture, not live inference.
+
+Phase 1A uses a separately named **test-only** Wii binary with `HM_ALLOW_UNSAFE_TEST_ENTROPY`. Never use it for live traffic. The entropy-policy binary is compiled without that flag and uses a deliberately non-secret, deterministic fixture seed for the test. It exercises production fail-closed policy, not production-quality seed provisioning. Boot 2 uses a fresh Dolphin user directory with only boot 1's SD image carried over. Assertion-parity digests cover check names and pass/fail tags, not all output. The overall test result does not imply physical-hardware or clean-host toolchain-rebuild verification.
+
+Toolchain provenance is also retained inside the local `devkitppc-void:rebuild-kit` image: `/opt/rebuild-kit/{manifest.json,files.sha256,provenance,context,reference}`. `--verify-rebuild-kit` checks its pinned image digests and all 799 listed files. The former host artifact directory `~/.hermes/artifacts/devkitppc-void-20261213/` was absent when checked; this does not establish where its exported archives went. The original clean-host base-image-load test remains unperformed.
+
 ## Reproducible Build & Test Commands
+
+The lower-level commands below operate in the checkout and reuse their named directories; prefer the fresh-workspace harness above for regression evidence.
 
 ```sh
 # Phase 0 on host

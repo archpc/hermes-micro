@@ -6,8 +6,11 @@ Generates ephemeral test CA + server certs (valid 'localhost' and wrong-host
 chunked OpenRouter-format SSE responses on 127.0.0.1:18443 and :18444.
 """
 
+import argparse
 import http.server
+import json
 import os
+import signal
 import ssl
 import subprocess
 import sys
@@ -15,25 +18,27 @@ import threading
 import time
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CERT_DIR = os.path.join(BASE_DIR, "build", "certs")
+DEFAULT_CERT_DIR = os.path.join(BASE_DIR, "build", "certs")
+CERT_DIR = DEFAULT_CERT_DIR
 
 
 def run_openssl(args):
     subprocess.run(["openssl"] + args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def generate_certs():
-    os.makedirs(CERT_DIR, exist_ok=True)
-    ca_key = os.path.join(CERT_DIR, "ca.key")
-    ca_crt = os.path.join(CERT_DIR, "ca.crt")
-    srv_key = os.path.join(CERT_DIR, "srv.key")
-    srv_csr = os.path.join(CERT_DIR, "srv.csr")
-    srv_crt = os.path.join(CERT_DIR, "srv.crt")
-    srv_ext = os.path.join(CERT_DIR, "srv.ext")
-    bad_key = os.path.join(CERT_DIR, "bad.key")
-    bad_csr = os.path.join(CERT_DIR, "bad.csr")
-    bad_crt = os.path.join(CERT_DIR, "bad.crt")
-    bad_ext = os.path.join(CERT_DIR, "bad.ext")
+def generate_certs(cert_dir=None):
+    target_dir = cert_dir or CERT_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    ca_key = os.path.join(target_dir, "ca.key")
+    ca_crt = os.path.join(target_dir, "ca.crt")
+    srv_key = os.path.join(target_dir, "srv.key")
+    srv_csr = os.path.join(target_dir, "srv.csr")
+    srv_crt = os.path.join(target_dir, "srv.crt")
+    srv_ext = os.path.join(target_dir, "srv.ext")
+    bad_key = os.path.join(target_dir, "bad.key")
+    bad_csr = os.path.join(target_dir, "bad.csr")
+    bad_crt = os.path.join(target_dir, "bad.crt")
+    bad_ext = os.path.join(target_dir, "bad.ext")
 
     # ECDSA P-256 CA (matches modern OpenRouter/Cloudflare ECDSA profile)
     run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", ca_key])
@@ -59,7 +64,7 @@ def generate_certs():
     # Emit C header with pinned test CA PEM
     with open(ca_crt, "r") as f:
         pem = f.read()
-    hdr_path = os.path.join(CERT_DIR, "test_ca_pem.h")
+    hdr_path = os.path.join(target_dir, "test_ca_pem.h")
     with open(hdr_path, "w") as f:
         f.write("#ifndef HM_TEST_CA_PEM_H\n#define HM_TEST_CA_PEM_H\n")
         f.write("static const unsigned char HM_TEST_CA_PEM[] =\n")
@@ -129,26 +134,57 @@ def start_server(port, cert, key):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "--reuse-certs":
-        srv_crt = os.path.join(CERT_DIR, "srv.crt")
-        srv_key = os.path.join(CERT_DIR, "srv.key")
-        bad_crt = os.path.join(CERT_DIR, "bad.crt")
-        bad_key = os.path.join(CERT_DIR, "bad.key")
+    ap = argparse.ArgumentParser(description="Local HTTPS/SSE fixture server for Phase 1A verification")
+    ap.add_argument("--reuse-certs", action="store_true", help="Reuse existing certs in --cert-dir")
+    ap.add_argument("--gen-only", action="store_true", help="Generate certs and exit")
+    ap.add_argument("--cert-dir", default=DEFAULT_CERT_DIR, help="Directory for test CA and server certs")
+    ap.add_argument("--valid-port", type=int, default=18443, help="Port for valid localhost cert (default: 18443)")
+    ap.add_argument("--bad-port", type=int, default=18444, help="Port for wrong-hostname cert (default: 18444)")
+    ap.add_argument("--ready-file", default=None, help="Optional JSON file written once servers are listening")
+    args = ap.parse_args()
+
+    cert_dir = os.path.abspath(args.cert_dir)
+    if args.reuse_certs:
+        srv_crt = os.path.join(cert_dir, "srv.crt")
+        srv_key = os.path.join(cert_dir, "srv.key")
+        bad_crt = os.path.join(cert_dir, "bad.crt")
+        bad_key = os.path.join(cert_dir, "bad.key")
+        for p in (srv_crt, srv_key, bad_crt, bad_key):
+            if not os.path.isfile(p):
+                print(f"MISSING_CERT {p}", file=sys.stderr)
+                sys.exit(2)
     else:
-        srv_crt, srv_key, bad_crt, bad_key = generate_certs()
-    if len(sys.argv) > 1 and sys.argv[1] == "--gen-only":
-        print("CERTS_READY")
+        srv_crt, srv_key, bad_crt, bad_key = generate_certs(cert_dir)
+    if args.gen_only:
+        print("CERTS_READY", flush=True)
         return
 
-    s1 = start_server(18443, srv_crt, srv_key)
-    s2 = start_server(18444, bad_crt, bad_key)
-    print("SERVERS_READY 18443 18444", flush=True)
+    s1 = start_server(args.valid_port, srv_crt, srv_key)
+    s2 = start_server(args.bad_port, bad_crt, bad_key)
+    if args.ready_file:
+        with open(args.ready_file, "w") as f:
+            json.dump({
+                "pid": os.getpid(),
+                "cert_dir": cert_dir,
+                "valid_port": args.valid_port,
+                "bad_port": args.bad_port,
+            }, f, indent=2)
+    stop_event = threading.Event()
+
+    def handle_stop(signum, frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+    print(f"SERVERS_READY {args.valid_port} {args.bad_port}", flush=True)
     try:
-        while True:
-            time.sleep(0.5)
-    except KeyboardInterrupt:
+        while not stop_event.is_set():
+            time.sleep(0.1)
+    finally:
         s1.shutdown()
         s2.shutdown()
+        s1.server_close()
+        s2.server_close()
 
 
 if __name__ == "__main__":
