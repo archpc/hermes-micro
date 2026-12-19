@@ -485,13 +485,14 @@ class Harness:
         ready_file = os.path.join(self.out_dir, "fixture_server_ready.json")
         srv_log_path = os.path.join(self.log_dir, "fixture-server.log")
         self.server_log_fh = open(srv_log_path, "w", encoding="utf-8")
+        server_argv = [
+            sys.executable, srv_script,
+            "--reuse-certs", "--cert-dir", self.cert_dir,
+            "--valid-port", "18443", "--bad-port", "18444",
+            "--ready-file", ready_file,
+        ]
         self.server_proc = subprocess.Popen(
-            [
-                sys.executable, srv_script,
-                "--reuse-certs", "--cert-dir", self.cert_dir,
-                "--valid-port", "18443", "--bad-port", "18444",
-                "--ready-file", ready_file,
-            ],
+            server_argv,
             cwd=self.ws,
             stdout=self.server_log_fh,
             stderr=subprocess.STDOUT,
@@ -509,6 +510,8 @@ class Harness:
 
         self.report["fixture_server"] = {
             "pid": self.server_proc.pid,
+            "argv": server_argv,
+            "cwd": self.ws,
             "host": "127.0.0.1",
             "valid_port": 18443,
             "bad_port": 18444,

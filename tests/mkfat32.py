@@ -88,7 +88,7 @@ def write_fat32_image(out_path, size_mib=64, volume_label="WIISD", volume_id=0x4
         os.makedirs(parent, exist_ok=True)
 
     image_bytes = total_sectors * bps
-    with open(out_path, "wb") as f:
+    with open(out_path, "xb") as f:
         # Allocate sparse file quickly, then populate metadata sectors
         f.truncate(image_bytes)
         f.seek(0)
