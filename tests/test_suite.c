@@ -90,6 +90,14 @@ static int m_store_append(void *ctx, const char *sid, const char *uid,
     return 0;
 }
 
+static int m_sink_append(void *ctx, const char *sid, const char *uid,
+                         hm_record_kind_t kind, const char *payload, size_t len) {
+    (void)sid; (void)uid; (void)kind; (void)payload; (void)len;
+    mock_env_t *e = (mock_env_t *)ctx;
+    e->append_calls++;
+    return 0;
+}
+
 static int m_store_replay(void *ctx, const char *sid,
                           int (*cb)(void *, const char *, hm_record_kind_t, const char *, size_t),
                           void *cb_ctx) {
@@ -1198,6 +1206,278 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
                               rt2.transcript.count == 7,
                          "t14_recovery_then_compact_preserves_interrupted_turn");
             hm_runtime_free(&rt2);
+        }
+    }
+
+    /* ---- Test 15: Retention invariants, lifecycle system preservation, full validation ---- */
+    {
+        static char r_big[4200];
+        memset(r_big, 'r', sizeof(r_big) - 1);
+        r_big[sizeof(r_big) - 1] = '\0';
+
+        mock_env_t base_env;
+        memset(&base_env, 0, sizeof(base_env));
+        base_env.plat_ctx = plat_ctx;
+        base_env.now_us = now_us; base_env.alloc_fn = alloc_fn;
+        base_env.free_fn = free_fn; base_env.mem_stats_fn = mem_stats_fn;
+
+        hm_hal_t hal;
+        init_hal(&hal, &base_env);
+
+        /* 15a: Retention invariants fail closed rather than dropping required state */
+        {
+            hm_runtime_t rt;
+            hm_request_plan_t plan;
+            hm_runtime_init(&rt, &hal, "c15_ret", "openrouter/test", "SYS");
+            hm_sse_tool_call_t tc;
+            memset(&tc, 0, sizeof(tc));
+            tc.active = true;
+            snprintf(tc.id, sizeof(tc.id), "call_unres_15");
+            snprintf(tc.name, sizeof(tc.name), "echo");
+            snprintf(tc.arguments, sizeof(tc.arguments), "{}");
+            tc.args_len = 2;
+
+            int a1 = hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, "start", NULL, NULL, NULL, 0);
+            int a2 = hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_ASSISTANT, r_big, NULL, NULL, &tc, 1);
+            int a3 = hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, r_big, NULL, NULL, NULL, 0);
+            record_check(out, a1 == 0 && a2 == 0 && a3 == 0 &&
+                              hm_runtime_plan_request(&rt, &plan) == -2 && !plan.compacted,
+                         "t15_unresolved_tool_call_not_dropped");
+            hm_runtime_free(&rt);
+
+            base_env.rec_count = 0;
+            hm_runtime_init(&rt, &hal, "c15_st", "openrouter/test", "SYS");
+            a1 = hm_store_append_msg_ex(&rt.transcript, &hal, HM_ROLE_USER, r_big, NULL, NULL, NULL, 0, HM_RETAIN_STATE);
+            a2 = hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, r_big, NULL, NULL, NULL, 0);
+            record_check(out, a1 == 0 && a2 == 0 && hm_runtime_plan_request(&rt, &plan) == -2,
+                         "t15_retained_state_not_dropped");
+            hm_runtime_free(&rt);
+
+            base_env.rec_count = 0;
+            hm_runtime_init(&rt, &hal, "c15_au", "openrouter/test", "SYS");
+            a1 = hm_store_append_msg_ex(&rt.transcript, &hal, HM_ROLE_ASSISTANT, r_big, NULL, NULL, &tc, 1, HM_RETAIN_AUTH);
+            a2 = hm_store_append_msg_ex(&rt.transcript, &hal, HM_ROLE_TOOL, "denied", "call_unres_15", "echo", NULL, 0, HM_RETAIN_AUTH);
+            a3 = hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, r_big, NULL, NULL, NULL, 0);
+            record_check(out, a1 == 0 && a2 == 0 && a3 == 0 &&
+                              hm_runtime_plan_request(&rt, &plan) == -2,
+                         "t15_retained_auth_not_dropped");
+            hm_runtime_free(&rt);
+
+            /* Real turn with requires_approval tool tags assistant+tool HM_RETAIN_AUTH */
+            base_env.rec_count = 0;
+            base_env.transport_calls = 0;
+            base_env.sse_script_idx = 0;
+            base_env.prompt_reply = HM_PROMPT_DENY;
+            base_env.sse_scripts[0] =
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_gate\",\"function\":{\"name\":\"gated\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                "data: [DONE]\n\n";
+            base_env.sse_scripts[1] =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n";
+            hm_runtime_init(&rt, &hal, "c15_gate", "openrouter/test", "SYS");
+            hm_tool_def_t gdef = { "gated", "gated", "{}", mock_echo_tool, &base_env, true, true };
+            hm_runtime_register_tool(&rt, &gdef);
+            char fb[32];
+            hm_turn_status_t st = hm_runtime_run_turn(&rt, "try", fb, sizeof(fb));
+            record_check(out, st == HM_TURN_OK && rt.transcript.count == 4 &&
+                              (rt.transcript.msgs[1].retain_flags & HM_RETAIN_AUTH) != 0 &&
+                              (rt.transcript.msgs[2].retain_flags & HM_RETAIN_AUTH) != 0,
+                         "t15_approval_decision_tagged_auth");
+            hm_runtime_free(&rt);
+        }
+
+        /* 15b: Lifecycle system-message preservation across eviction & all-pinned fail-closed */
+        {
+            mock_env_t e2;
+            memset(&e2, 0, sizeof(e2));
+            e2.plat_ctx = plat_ctx;
+            e2.now_us = now_us; e2.alloc_fn = alloc_fn;
+            e2.free_fn = free_fn; e2.mem_stats_fn = mem_stats_fn;
+            hm_hal_t hs;
+            init_hal(&hs, &e2);
+            hs.store_append = m_sink_append;
+
+            /* Non-first HM_ROLE_SYSTEM survives eviction past HM_MAX_MESSAGES */
+            hm_transcript_t t;
+            hm_transcript_init(&t, "c15_ev");
+            hm_store_append_msg(&t, &hs, HM_ROLE_SYSTEM, "SYS_0", NULL, NULL, NULL, 0);
+            hm_store_append_msg(&t, &hs, HM_ROLE_SYSTEM, "SYS_1", NULL, NULL, NULL, 0);
+            for (int i = 2; i < HM_MAX_MESSAGES; i++) {
+                hm_store_append_msg(&t, &hs, HM_ROLE_USER, "u", NULL, NULL, NULL, 0);
+            }
+            int rc_ev = hm_store_append_msg(&t, &hs, HM_ROLE_USER, "last", NULL, NULL, NULL, 0);
+            bool has_s0 = false, has_s1 = false;
+            for (size_t i = 0; i < t.count; i++) {
+                if (t.msgs[i].role == HM_ROLE_SYSTEM && t.msgs[i].content) {
+                    if (strcmp(t.msgs[i].content, "SYS_0") == 0) has_s0 = true;
+                    if (strcmp(t.msgs[i].content, "SYS_1") == 0) has_s1 = true;
+                }
+            }
+            record_check(out, rc_ev == 0 && t.count == HM_MAX_MESSAGES && has_s0 && has_s1,
+                         "t15_non_first_system_survives_eviction");
+            hm_transcript_free(&t, &hs);
+
+            /* Full transcript of HM_ROLE_SYSTEM fails closed BEFORE store_append */
+            hm_transcript_init(&t, "c15_fullsys");
+            e2.append_calls = 0;
+            for (int i = 0; i < HM_MAX_MESSAGES; i++) {
+                hm_store_append_msg(&t, &hs, HM_ROLE_SYSTEM, "sys", NULL, NULL, NULL, 0);
+            }
+            int appends_before = e2.append_calls;
+            int rc_full = hm_store_append_msg(&t, &hs, HM_ROLE_USER, "blocked", NULL, NULL, NULL, 0);
+            record_check(out, rc_full != 0 && t.count == HM_MAX_MESSAGES &&
+                              e2.append_calls == appends_before,
+                         "t15_all_system_full_fails_closed_no_persist");
+            hm_transcript_free(&t, &hs);
+
+            /* Resolved assistant(tool_calls)+tool pair evicts atomically without orphan */
+            hm_transcript_init(&t, "c15_pair");
+            hm_sse_tool_call_t tc;
+            memset(&tc, 0, sizeof(tc));
+            tc.active = true;
+            snprintf(tc.id, sizeof(tc.id), "call_ev_1");
+            snprintf(tc.name, sizeof(tc.name), "echo");
+            snprintf(tc.arguments, sizeof(tc.arguments), "{}");
+            tc.args_len = 2;
+            hm_store_append_msg(&t, &hs, HM_ROLE_SYSTEM, "SYS_P", NULL, NULL, NULL, 0);
+            hm_store_append_msg(&t, &hs, HM_ROLE_ASSISTANT, "", NULL, NULL, &tc, 1);
+            hm_store_append_msg(&t, &hs, HM_ROLE_TOOL, "ok", "call_ev_1", "echo", NULL, 0);
+            for (int i = 3; i < HM_MAX_MESSAGES; i++) {
+                hm_store_append_msg(&t, &hs, HM_ROLE_USER, "u", NULL, NULL, NULL, 0);
+            }
+            int rc_p = hm_store_append_msg(&t, &hs, HM_ROLE_USER, "new", NULL, NULL, NULL, 0);
+            bool any_orphan = false;
+            for (size_t i = 0; i < t.count; i++) {
+                if (t.msgs[i].role == HM_ROLE_TOOL) any_orphan = true;
+            }
+            record_check(out, rc_p == 0 && !any_orphan && t.msgs[0].role == HM_ROLE_SYSTEM &&
+                              t.count == HM_MAX_MESSAGES - 1u,
+                         "t15_evicts_resolved_tool_pair_atomically");
+            hm_transcript_free(&t, &hs);
+        }
+
+        /* 15c: Full validation of consumed fields before hashing/serialization + boundaries */
+        {
+            hm_runtime_t rt;
+            hm_request_plan_t plan;
+            hm_sse_tool_call_t tc;
+            char fb[32];
+
+            /* Unterminated rt->model */
+            hm_runtime_init(&rt, &hal, "c15_v1", "m", "");
+            memset(rt.model, 'M', sizeof(rt.model));
+            record_check(out, !hm_runtime_validate_transcript(&rt) &&
+                              hm_runtime_plan_request(&rt, &plan) == -1,
+                         "t15_reject_unterminated_model");
+
+            /* Unterminated rt->system_prompt */
+            hm_runtime_init(&rt, &hal, "c15_v2", "m", "");
+            memset(rt.system_prompt, 'S', sizeof(rt.system_prompt));
+            record_check(out, !hm_runtime_validate_transcript(&rt),
+                         "t15_reject_unterminated_system_prompt");
+
+            /* Unterminated m->uid and m->tool_name */
+            hm_runtime_init(&rt, &hal, "c15_v3", "m", "");
+            rt.transcript.count = 1;
+            memset(&rt.transcript.msgs[0], 0, sizeof(hm_msg_t));
+            rt.transcript.msgs[0].role = HM_ROLE_USER;
+            memset(rt.transcript.msgs[0].uid, 'U', sizeof(rt.transcript.msgs[0].uid));
+            record_check(out, !hm_runtime_validate_transcript(&rt),
+                         "t15_reject_unterminated_uid");
+
+            memset(rt.transcript.msgs[0].uid, 0, sizeof(rt.transcript.msgs[0].uid));
+            memset(rt.transcript.msgs[0].tool_name, 'T', HM_TOOL_NAME_MAX);
+            record_check(out, !hm_runtime_validate_transcript(&rt),
+                         "t15_reject_unterminated_msg_tool_name");
+
+            /* Active tool call: unterminated name, args_len == MAX, args_len == MAX - 1 */
+            memset(&rt.transcript.msgs[0], 0, sizeof(hm_msg_t));
+            rt.transcript.msgs[0].role = HM_ROLE_ASSISTANT;
+            memset(&tc, 0, sizeof(tc));
+            tc.active = true;
+            snprintf(tc.id, sizeof(tc.id), "call_v");
+            memset(tc.name, 'N', HM_TOOL_NAME_MAX);
+            rt.transcript.msgs[0].tool_calls = &tc;
+            rt.transcript.msgs[0].tool_call_count = 1;
+            record_check(out, hm_runtime_plan_request(&rt, &plan) == -1,
+                         "t15_reject_unterminated_tc_name");
+
+            snprintf(tc.name, sizeof(tc.name), "echo");
+            tc.args_len = HM_TOOL_ARGS_MAX;
+            record_check(out, hm_runtime_plan_request(&rt, &plan) == -1,
+                         "t15_reject_tc_args_len_eq_max");
+
+            tc.args_len = HM_TOOL_ARGS_MAX - 1u;
+            record_check(out, hm_runtime_validate_transcript(&rt),
+                         "t15_accept_tc_args_len_max_minus_1");
+
+            /* Pre-existing malformed transcript rejected by run_turn BEFORE append */
+            base_env.append_calls = 0;
+            base_env.transport_calls = 0;
+            rt.transcript.msgs[0].role = (hm_role_t)77;
+            hm_turn_status_t st = hm_runtime_run_turn(&rt, "hi", fb, sizeof(fb));
+            record_check(out, st == HM_TURN_TRANSPORT_ERR &&
+                              base_env.append_calls == 0 &&
+                              base_env.transport_calls == 0,
+                         "t15_run_turn_validates_before_append_and_hash");
+
+            /* Store append rejects invalid role and unterminated tool_call_id */
+            hm_transcript_t t;
+            hm_transcript_init(&t, "c15_bad_app");
+            char bad_id[HM_TOOL_ID_MAX];
+            memset(bad_id, 'I', sizeof(bad_id));
+            record_check(out, hm_store_append_msg(&t, &hal, (hm_role_t)99, "x", NULL, NULL, NULL, 0) != 0 &&
+                              hm_store_append_msg(&t, &hal, HM_ROLE_TOOL, "x", bad_id, NULL, NULL, 0) != 0,
+                         "t15_store_append_rejects_malformed");
+
+            /* Retain flags round-trip through store persistence & recovery */
+            base_env.rec_count = 0;
+            hm_store_append_msg_ex(&t, &hal, HM_ROLE_USER, "key fact", NULL, NULL, NULL, 0, HM_RETAIN_STATE);
+            hm_store_append_msg(&t, &hal, HM_ROLE_SYSTEM, "second sys", NULL, NULL, NULL, 0);
+            hm_transcript_free(&t, &hal);
+
+            hm_transcript_t tr;
+            hm_transcript_init(&tr, "c15_bad_app");
+            hm_recovery_report_t rr;
+            int rrc = hm_store_recover(&tr, &hal, &rr);
+            record_check(out, rrc == 0 && tr.count == 2 &&
+                              (tr.msgs[0].retain_flags & HM_RETAIN_STATE) != 0 &&
+                              (tr.msgs[1].retain_flags & HM_RETAIN_SYSTEM) != 0,
+                         "t15_retain_flags_persist_and_recover");
+            hm_transcript_free(&tr, &hal);
+
+            /* Unknown role in replay payload fails closed */
+            base_env.rec_count = 1;
+            snprintf(g_recs[0].session_id, sizeof(g_recs[0].session_id), "c15_bad_rep");
+            snprintf(g_recs[0].uid, sizeof(g_recs[0].uid), "u-1");
+            g_recs[0].kind = HM_REC_MESSAGE;
+            const char *bad_json = "{\"role\":\"bogus\",\"content\":\"x\"}";
+            snprintf(g_recs[0].payload, sizeof(g_recs[0].payload), "%s", bad_json);
+            g_recs[0].payload_len = strlen(bad_json);
+            hm_transcript_init(&tr, "c15_bad_rep");
+            record_check(out, hm_store_recover(&tr, &hal, &rr) != 0 && tr.count == 0,
+                         "t15_replay_rejects_unknown_role");
+
+            /* Legacy replay payload without "retain" stays backwards-compatible */
+            const char *leg_json = "{\"role\":\"system\",\"content\":\"legacy sys\"}";
+            snprintf(g_recs[0].payload, sizeof(g_recs[0].payload), "%s", leg_json);
+            g_recs[0].payload_len = strlen(leg_json);
+            record_check(out, hm_store_recover(&tr, &hal, &rr) == 0 && tr.count == 1 &&
+                              (tr.msgs[0].retain_flags & HM_RETAIN_SYSTEM) != 0,
+                         "t15_replay_legacy_system_sets_retain");
+            hm_transcript_free(&tr, &hal);
+
+            /* hm_transcript_hashes safely handles unterminated tool_call_id */
+            hm_transcript_t th;
+            hm_transcript_init(&th, "c15_hash");
+            th.count = 1;
+            th.msgs[0].role = HM_ROLE_TOOL;
+            memset(th.msgs[0].tool_call_id, 'Z', HM_TOOL_ID_MAX);
+            uint64_t ph = 0, lh = 0;
+            size_t tc_chars = 0;
+            hm_transcript_hashes(&th, &ph, &lh, &tc_chars);
+            record_check(out, ph != 0 && lh != 0 && tc_chars == 0,
+                         "t15_hashes_bounded_unterminated_id");
         }
     }
 

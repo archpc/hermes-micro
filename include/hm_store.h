@@ -18,8 +18,16 @@ typedef enum hm_role {
     HM_ROLE_TOOL      = 3
 } hm_role_t;
 
+/* Explicit lifecycle retention flags persisted with every message record. */
+#define HM_RETAIN_NONE       0x00u
+#define HM_RETAIN_SYSTEM     0x01u /* system instructions (always set for HM_ROLE_SYSTEM) */
+#define HM_RETAIN_STATE      0x02u /* essential conversational state */
+#define HM_RETAIN_AUTH       0x04u /* authorization policy or approval decision */
+#define HM_RETAIN_UNRESOLVED 0x08u /* derived at runtime: unresolved assistant tool_calls */
+
 typedef struct hm_msg {
     hm_role_t           role;
+    uint8_t             retain_flags;
     char                uid[48];
     char                tool_call_id[HM_TOOL_ID_MAX];
     char                tool_name[HM_TOOL_NAME_MAX];
@@ -61,6 +69,24 @@ int hm_store_append_msg(hm_transcript_t *t,
                         const char *tool_name,
                         const hm_sse_tool_call_t *tool_calls,
                         size_t tool_call_count);
+
+/*
+ * Durable append with explicit retention flags. Automatically sets
+ * HM_RETAIN_SYSTEM when role == HM_ROLE_SYSTEM. Fails closed before mutating
+ * the durable store or transcript if no evictable slot exists when full.
+ */
+int hm_store_append_msg_ex(hm_transcript_t *t,
+                           const hm_hal_t *hal,
+                           hm_role_t role,
+                           const char *content,
+                           const char *tool_call_id,
+                           const char *tool_name,
+                           const hm_sse_tool_call_t *tool_calls,
+                           size_t tool_call_count,
+                           uint8_t retain_flags);
+
+/* True when msg[idx] must be retained across eviction and compaction. */
+bool hm_msg_is_retained(const hm_transcript_t *t, size_t idx);
 
 /*
  * Replay session from HAL store and detect interrupted turns

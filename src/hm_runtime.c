@@ -133,6 +133,10 @@ static void jw_tools(hm_jw_t *w, const hm_runtime_t *rt) {
     hm_jw_lit(w, "]");
 }
 
+static bool is_cstr_nul_bounded(const char *s, size_t cap) {
+    return s != NULL && cap > 0 && memchr(s, '\0', cap) != NULL;
+}
+
 static bool is_valid_role(hm_role_t r) {
     return (r == HM_ROLE_SYSTEM || r == HM_ROLE_USER ||
             r == HM_ROLE_ASSISTANT || r == HM_ROLE_TOOL);
@@ -140,10 +144,10 @@ static bool is_valid_role(hm_role_t r) {
 
 static bool assistant_declares_call(const hm_msg_t *m, const char *call_id) {
     if (!m || m->role != HM_ROLE_ASSISTANT || !call_id || !call_id[0]) return false;
-    if (memchr(call_id, '\0', HM_TOOL_ID_MAX) == NULL) return false;
+    if (!is_cstr_nul_bounded(call_id, HM_TOOL_ID_MAX)) return false;
     for (size_t i = 0; i < m->tool_call_count; i++) {
         const hm_sse_tool_call_t *tc = &m->tool_calls[i];
-        if (!tc->active || memchr(tc->id, '\0', HM_TOOL_ID_MAX) == NULL) continue;
+        if (!tc->active || !is_cstr_nul_bounded(tc->id, HM_TOOL_ID_MAX)) continue;
         if (strcmp(tc->id, call_id) == 0) return true;
     }
     return false;
@@ -151,7 +155,7 @@ static bool assistant_declares_call(const hm_msg_t *m, const char *call_id) {
 
 static int find_matching_assistant(const hm_transcript_t *t, size_t tool_idx) {
     const hm_msg_t *tm = &t->msgs[tool_idx];
-    if (!tm->tool_call_id[0] || memchr(tm->tool_call_id, '\0', HM_TOOL_ID_MAX) == NULL) return -1;
+    if (!tm->tool_call_id[0] || !is_cstr_nul_bounded(tm->tool_call_id, HM_TOOL_ID_MAX)) return -1;
     for (size_t i = tool_idx; i > 0; i--) {
         if (assistant_declares_call(&t->msgs[i - 1], tm->tool_call_id)) {
             return (int)(i - 1);
@@ -161,18 +165,39 @@ static int find_matching_assistant(const hm_transcript_t *t, size_t tool_idx) {
 }
 
 /*
- * Validate transcript integrity before sizing or compacting a request.
- * Rejects corrupted counts, invalid roles, inconsistent pointers/lengths,
- * and orphaned HM_ROLE_TOOL messages lacking a preceding matching assistant.
+ * Validate every field consumed by hashing, planning, compaction, and request
+ * serialization. Rejects corrupted counts, invalid roles, unterminated fixed
+ * strings, inconsistent pointers/lengths, invalid tool-call fields, and
+ * orphaned HM_ROLE_TOOL messages.
  */
-static bool validate_transcript(const hm_transcript_t *t) {
-    if (!t || t->count > HM_MAX_MESSAGES) return false;
+bool hm_runtime_validate_transcript(const hm_runtime_t *rt) {
+    if (!rt) return false;
+    if (!is_cstr_nul_bounded(rt->model, sizeof(rt->model))) return false;
+    if (!is_cstr_nul_bounded(rt->system_prompt, sizeof(rt->system_prompt))) return false;
+    if (rt->tool_count > HM_MAX_TOOLS) return false;
+    for (size_t i = 0; i < rt->tool_count; i++) {
+        if (!rt->tools[i].name || !rt->tools[i].name[0]) return false;
+    }
+
+    const hm_transcript_t *t = &rt->transcript;
+    if (t->count > HM_MAX_MESSAGES) return false;
     for (size_t i = 0; i < t->count; i++) {
         const hm_msg_t *m = &t->msgs[i];
         if (!is_valid_role(m->role)) return false;
+        if (!is_cstr_nul_bounded(m->uid, sizeof(m->uid))) return false;
+        if (!is_cstr_nul_bounded(m->tool_call_id, HM_TOOL_ID_MAX)) return false;
+        if (!is_cstr_nul_bounded(m->tool_name, HM_TOOL_NAME_MAX)) return false;
         if (m->content_len > 0 && !m->content) return false;
+        if (m->content_len > (size_t)INT_MAX) return false;
         if (m->tool_call_count > HM_MAX_TOOL_CALLS) return false;
         if (m->tool_call_count > 0 && !m->tool_calls) return false;
+        for (size_t k = 0; k < m->tool_call_count; k++) {
+            const hm_sse_tool_call_t *tc = &m->tool_calls[k];
+            if (!tc->active) continue;
+            if (!is_cstr_nul_bounded(tc->id, HM_TOOL_ID_MAX) || !tc->id[0]) return false;
+            if (!is_cstr_nul_bounded(tc->name, HM_TOOL_NAME_MAX) || !tc->name[0]) return false;
+            if (tc->args_len >= HM_TOOL_ARGS_MAX) return false;
+        }
         if (m->role == HM_ROLE_TOOL) {
             if (find_matching_assistant(t, i) < 0) return false;
         }
@@ -270,8 +295,7 @@ static bool has_orphaned_tool_after(const hm_transcript_t *t, size_t compact_end
 int hm_runtime_plan_request(const hm_runtime_t *rt, hm_request_plan_t *plan) {
     if (!rt || !plan) return -1;
     memset(plan, 0, sizeof(*plan));
-    if (rt->tool_count > HM_MAX_TOOLS) return -1;
-    if (!validate_transcript(&rt->transcript)) return -1;
+    if (!hm_runtime_validate_transcript(rt)) return -1;
 
     /* Uncompacted exact sizing pass */
     int orig = build_request_json_plan(rt, NULL, NULL, 0);
@@ -294,7 +318,7 @@ int hm_runtime_plan_request(const hm_runtime_t *rt, hm_request_plan_t *plan) {
         }
     }
 
-    /* Advance past oldest atomic conversational turn units until request fits. */
+    /* Advance past oldest evictable historical turn units until request fits. */
     size_t cursor = 0;
     size_t omitted = 0;
     size_t preserved_sys = 0;
@@ -323,11 +347,22 @@ int hm_runtime_plan_request(const hm_runtime_t *rt, hm_request_plan_t *plan) {
             }
         }
 
+        /*
+         * Explicit retention invariant: never silently discard essential
+         * conversational state, authorization decisions, or unresolved tool
+         * calls. HM_ROLE_SYSTEM messages inside the unit are preserved
+         * out-of-band verbatim; any other retained message fails closed.
+         */
         size_t unit_omitted = 0;
         size_t unit_sys = 0;
         for (size_t k = cursor; k < unit_end; k++) {
-            if (rt->transcript.msgs[k].role == HM_ROLE_SYSTEM) unit_sys++;
-            else unit_omitted++;
+            if (rt->transcript.msgs[k].role == HM_ROLE_SYSTEM) {
+                unit_sys++;
+            } else if (hm_msg_is_retained(&rt->transcript, k)) {
+                return -2;
+            } else {
+                unit_omitted++;
+            }
         }
 
         /* Never split an assistant(tool_calls) away from a tool result past unit_end. */
@@ -368,6 +403,9 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
     if (!rt || !rt->hal || !user_input) return HM_TURN_TRANSPORT_ERR;
     if (final_out && final_cap > 0) final_out[0] = '\0';
 
+    /* Validate existing runtime and transcript BEFORE appending, hashing, or serializing. */
+    if (!hm_runtime_validate_transcript(rt)) return HM_TURN_TRANSPORT_ERR;
+
     /* Persist user message before starting loop */
     if (hm_store_append_msg(&rt->transcript, rt->hal, HM_ROLE_USER,
                             user_input, NULL, NULL, NULL, 0) != 0) {
@@ -377,6 +415,12 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
     for (int iter = 0; iter < rt->max_iterations; iter++) {
         if (rt->interrupt_requested) return HM_TURN_INTERRUPTED;
 
+        /* Validate and compute exact preflight compaction plan BEFORE hashing. */
+        hm_request_plan_t plan;
+        int plan_rc = hm_runtime_plan_request(rt, &plan);
+        if (plan_rc == -2) return HM_TURN_REQUEST_TOO_LARGE;
+        if (plan_rc != 0) return HM_TURN_TRANSPORT_ERR;
+
         /* Preflight compaction check using usage anchor or rough estimate */
         uint64_t ph = 0, lh = 0;
         size_t total_chars = 0;
@@ -385,12 +429,6 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
         int64_t pressure = hm_anchor_effective_tokens(&rt->anchor, rt->transcript.count,
                                                       ph, lh, 0, rough);
         bool token_pressure = hm_compaction_should_trigger(&rt->compaction, pressure);
-
-        /* Exact preflight with bounded non-destructive request compaction. */
-        hm_request_plan_t plan;
-        int plan_rc = hm_runtime_plan_request(rt, &plan);
-        if (plan_rc == -2) return HM_TURN_REQUEST_TOO_LARGE;
-        if (plan_rc != 0) return HM_TURN_TRANSPORT_ERR;
 
         rt->last_req_orig_bytes = plan.original_len;
         rt->last_req_final_bytes = plan.final_len;
@@ -455,13 +493,25 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
         hm_bucket_add_usage(&rt->usage, &sse->usage);
 
         if (sse->tool_call_count > 0) {
+            /* Mark assistant row HM_RETAIN_AUTH when any requested tool is approval-gated. */
+            uint8_t assist_flags = HM_RETAIN_NONE;
+            for (size_t i = 0; i < sse->tool_call_count; i++) {
+                const hm_sse_tool_call_t *tc = &sse->tool_calls[i];
+                if (!tc->active) continue;
+                const hm_tool_def_t *def = find_tool(rt, tc->name);
+                if (!def || def->requires_approval) {
+                    assist_flags |= HM_RETAIN_AUTH;
+                    break;
+                }
+            }
             /*
              * DURABILITY INVARIANT: persist assistant tool_calls row BEFORE
              * executing any tool. A failed append aborts the turn.
              */
-            if (hm_store_append_msg(&rt->transcript, rt->hal, HM_ROLE_ASSISTANT,
-                                    sse->content, NULL, NULL,
-                                    sse->tool_calls, sse->tool_call_count) != 0) {
+            if (hm_store_append_msg_ex(&rt->transcript, rt->hal, HM_ROLE_ASSISTANT,
+                                       sse->content, NULL, NULL,
+                                       sse->tool_calls, sse->tool_call_count,
+                                       assist_flags) != 0) {
                 rt->hal->free(rt->hal->ctx, sse);
                 return HM_TURN_STORE_ERROR;
             }
@@ -474,17 +524,21 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
                 const hm_tool_def_t *def = find_tool(rt, tc->name);
                 char tool_out[1024];
                 bool ok = false;
+                uint8_t tool_flags = HM_RETAIN_NONE;
 
                 if (!def) {
                     snprintf(tool_out, sizeof(tool_out),
                              "{\"error\":\"unknown tool\",\"tool\":\"%s\"}", tc->name);
+                    tool_flags |= HM_RETAIN_AUTH;
                 } else {
+                    if (def->requires_approval) tool_flags |= HM_RETAIN_AUTH;
                     hm_approval_result_t ap = hm_approval_check(&rt->approval, rt->hal,
                                                                 tc->name, tc->arguments,
                                                                 def->requires_approval);
                     if (!ap.approved) {
                         snprintf(tool_out, sizeof(tool_out),
                                  "{\"error\":\"denied\",\"reason\":\"%s\"}", ap.reason);
+                        tool_flags |= HM_RETAIN_AUTH;
                     } else {
                         int rc = def->handler(def->tool_ctx, tc->arguments,
                                               tool_out, sizeof(tool_out));
@@ -502,8 +556,9 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
                     rt->hal->emit_event(rt->hal->ctx, &ev);
                 }
 
-                if (hm_store_append_msg(&rt->transcript, rt->hal, HM_ROLE_TOOL,
-                                        tool_out, tc->id, tc->name, NULL, 0) != 0) {
+                if (hm_store_append_msg_ex(&rt->transcript, rt->hal, HM_ROLE_TOOL,
+                                           tool_out, tc->id, tc->name, NULL, 0,
+                                           tool_flags) != 0) {
                     rt->hal->free(rt->hal->ctx, sse);
                     return HM_TURN_STORE_ERROR;
                 }

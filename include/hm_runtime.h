@@ -85,10 +85,21 @@ void hm_runtime_free(hm_runtime_t *rt);
 bool hm_runtime_register_tool(hm_runtime_t *rt, const hm_tool_def_t *def);
 
 /*
+ * Validate all runtime and transcript fields consumed by hashing, planning,
+ * compaction, and request serialization (bounds, enums, NUL termination,
+ * tool-call fields, and tool_call/tool pairing). Zero heap allocations.
+ */
+bool hm_runtime_validate_transcript(const hm_runtime_t *rt);
+
+/*
  * Validate the transcript and compute a bounded, non-destructive request plan
  * fitting within HM_REQUEST_MAX_BYTES (including trailing NUL). Performs zero
- * heap allocations and never drops system prompts, HM_ROLE_SYSTEM messages,
- * registered tool schemas, or the active user turn.
+ * heap allocations. Retention invariants:
+ *   - rt->system_prompt and all HM_ROLE_SYSTEM messages are always retained.
+ *   - Registered tool schemas (rt->tools[]) are always retained.
+ *   - Active user turn (last HM_ROLE_USER through count-1) is always retained.
+ *   - Unresolved assistant tool_calls and messages flagged HM_RETAIN_STATE or
+ *     HM_RETAIN_AUTH are never silently discarded.
  *
  * Returns:
  *   0  -> valid plan written to *plan
