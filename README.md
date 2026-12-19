@@ -79,7 +79,7 @@ Total Wii working memory for the Phase 1A image (static + ~128 KiB `libogc` stac
 
 For the full host and Dolphin regression, run from a committed checkout. The harness archives the chosen Git commit, refuses to use uncommitted harness code, creates a new workspace and virtual FAT32 SD cards, and leaves the checkout and real Dolphin profile untouched. It records the commands, wall times, identities, digests, emulator logs, SD results and suite measurements in `report.json` and `SUMMARY.md`.
 
-Prerequisites: macOS with Python 3.9+, a C compiler, OpenSSL-compatible CLI, Apple `container` with the pinned `devkitppc-void:baseline` image already loaded, and Dolphin 2609b at `/Applications/Dolphin.app/Contents/MacOS/Dolphin`. Ports `127.0.0.1:18443` and `:18444` must be free. The output directory must not already exist. Each run generates short-lived fixture certificates and must complete while they are valid.
+Prerequisites: macOS with `git`, `bash`, `ar`, `tar` (with bzip2 support), Python 3.9+, a C compiler, OpenSSL-compatible CLI, Apple `container` with the pinned `devkitppc-void:baseline` image already loaded, and Dolphin 2609b at `/Applications/Dolphin.app/Contents/MacOS/Dolphin` (`curl` is only needed for `--fetch-mbedtls`). Ports `127.0.0.1:18443` and `:18444` must be free. The output directory must not already exist. Each run generates short-lived fixture certificates and must complete while they are valid.
 
 ```sh
 # Download only the pinned upstream source archive once, or supply an existing copy.

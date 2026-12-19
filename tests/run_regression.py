@@ -26,6 +26,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -387,9 +388,12 @@ class Harness:
                     prov["rebuild_kit_files_verified"] = True
                     prov["rebuild_kit_file_count"] = int(rk_chk.stdout.strip().splitlines()[-1])
                 else:
-                    self.blockers.append("rebuild-kit files.sha256 verification failed")
+                    raise RuntimeError("rebuild-kit files.sha256 verification failed")
         else:
-            self.blockers.append(f"OCI rebuild-kit image {REBUILD_KIT_IMAGE} not found locally")
+            msg = f"OCI rebuild-kit image {REBUILD_KIT_IMAGE} not found locally"
+            if self.args.verify_rebuild_kit:
+                raise RuntimeError(msg)
+            self.blockers.append(msg)
 
         self.prov_info = prov
         self.report["provenance"] = prov
@@ -990,6 +994,12 @@ def main():
     args = ap.parse_args()
 
     h = Harness(args)
+
+    def _on_sigterm(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    exit_code = 1
     try:
         h.collect_git_info()
         h.export_fresh_workspace()
@@ -999,17 +1009,23 @@ def main():
         h.build_host_all()
         h.build_wii_all()
         h.run_all_suites()
+        exit_code = 0 if h.report["overall_pass"] else 1
+    except SystemExit as exc:
+        h.blockers.append(f"Harness terminated early (exit {exc.code})")
+        h.report["overall_pass"] = False
+        exit_code = exc.code if isinstance(exc.code, int) else 1
     except Exception as exc:
         h.blockers.append(f"Harness error: {exc}")
         h.report["overall_pass"] = False
         print(f"REGRESSION_ERROR: {exc}", file=sys.stderr)
+        exit_code = 1
     finally:
         h.stop_server()
         json_path, md_path = h.write_reports()
 
     status = "PASS" if h.report["overall_pass"] else "FAIL"
     print(f"REGRESSION_{status} out_dir={h.out_dir} report={json_path} summary={md_path}")
-    sys.exit(0 if h.report["overall_pass"] else 1)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
