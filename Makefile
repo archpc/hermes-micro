@@ -42,7 +42,7 @@ entropy-host-build: p1a-certs build/libmbedtls_host.a
 # Production entropy policy (no unsafe test opt-in): must fail closed without a
 # provisioned seed. The harness provisions one, consumes it, then tests absence.
 entropy-wii-build: p1a-certs
-	container run --rm --name hermes-micro-dkp-entropy \
+	container run --rm --network none --name hermes-micro-dkp-entropy \
 	  -v $(WORK_DIR):/work -w /work \
 	  $(DKP_IMAGE) \
 	  bash -lc 'export PATH=/opt/devkitpro/devkitPPC/bin:$$PATH && \
@@ -84,7 +84,7 @@ host-test: host-build
 
 wii-build:
 	@mkdir -p build
-	container run --rm --name hermes-micro-dkp-build \
+	container run --rm --network none --name hermes-micro-dkp-build \
 	  -v $(WORK_DIR):/work -w /work \
 	  $(DKP_IMAGE) \
 	  bash -lc 'export PATH=/opt/devkitpro/devkitPPC/bin:$$PATH && \
@@ -139,11 +139,14 @@ p1a-host-build: p1a-certs build/libmbedtls_host.a
 	size build/hm_p1a_host
 
 p1a-wii-test-build: P1A_EXTRA_CFLAGS = -DHM_ALLOW_UNSAFE_TEST_ENTROPY
+p1a-wii-test-build: P1A_OUT = hm_p1a_wii_test
 p1a-wii-test-build: p1a-wii-build
+
+P1A_OUT ?= hm_p1a_wii
 
 p1a-wii-build: p1a-certs
 	@mkdir -p build/mbedtls_wii
-	container run --rm --name hermes-micro-dkp-p1a \
+	container run --rm --network none --name hermes-micro-dkp-p1a \
 	  -v $(WORK_DIR):/work -w /work \
 	  $(DKP_IMAGE) \
 	  bash -lc 'export PATH=/opt/devkitpro/devkitPPC/bin:$$PATH && \
@@ -161,15 +164,15 @@ p1a-wii-build: p1a-certs
 	      -Iinclude -Itests -Ibuild/certs -Ithird_party/mbedtls/include -I/opt/devkitpro/libogc/include \
 	      -DMBEDTLS_CONFIG_FILE=\"hm_mbedtls_config.h\" \
 	      -L/opt/devkitpro/libogc/lib/wii \
-	      -o build/hm_p1a_wii.elf $(CORE_SRCS) $(P1A_SRCS) tests/main_p1a_wii.c \
+	      -o build/$(P1A_OUT).elf $(CORE_SRCS) $(P1A_SRCS) tests/main_p1a_wii.c \
 	      build/libmbedtls_wii.a -lfat -logc -lm && \
-	    elf2dol build/hm_p1a_wii.elf build/hm_p1a_wii.dol && \
-	    powerpc-eabi-size build/hm_p1a_wii.elf'
+	    elf2dol build/$(P1A_OUT).elf build/$(P1A_OUT).dol && \
+	    powerpc-eabi-size build/$(P1A_OUT).elf'
 
-# Phase 1A in Dolphin. Run twice for the cross-boot recovery pass: the first boot
-# writes the crash fixture and an SD flag, the second boot consumes it.
-# EnableCustomRTC/CustomRTCValue pin the emulated RTC to UTC, because the cert
-# fixtures are issued in UTC and newlib reports RTC time without a timezone.
+# Phase 1A in Dolphin (TEST-ONLY entropy bypass binary). Run twice for the cross-boot
+# recovery pass: the first boot writes the crash fixture and an SD flag, the second
+# boot consumes it. EnableCustomRTC/CustomRTCValue pin the emulated RTC to UTC, because
+# the cert fixtures are issued in UTC and newlib reports RTC time without a timezone.
 p1a-dolphin: p1a-wii-test-build
 	@mkdir -p dolphin-p1a
 	$(DOLPHIN) --batch --user $(WORK_DIR)/dolphin-p1a \
@@ -182,7 +185,7 @@ p1a-dolphin: p1a-wii-test-build
 	  -C Logger.Options.Verbosity=4 \
 	  -C Logger.Logs.BOOT=True \
 	  -C Logger.Logs.IOS_STM=True \
-	  -e $(WORK_DIR)/build/hm_p1a_wii.dol
+	  -e $(WORK_DIR)/build/hm_p1a_wii_test.dol
 
 clean:
 	rm -rf build
