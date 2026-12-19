@@ -32,6 +32,16 @@ typedef struct hm_tool_def {
     bool        requires_approval; /* routed through hm_approval_check */
 } hm_tool_def_t;
 
+typedef struct hm_request_plan {
+    bool   valid;
+    bool   compacted;
+    size_t original_len;    /* serialized JSON length before compaction (excl. NUL) */
+    size_t final_len;       /* serialized JSON length after compaction (excl. NUL) */
+    size_t compact_end;     /* non-system messages at indices < compact_end omitted */
+    size_t omitted_count;   /* number of non-system messages omitted */
+    size_t preserved_sys;   /* number of HM_ROLE_SYSTEM messages preserved < compact_end */
+} hm_request_plan_t;
+
 typedef struct hm_runtime {
     const hm_hal_t        *hal;
     char                   model[64];
@@ -50,6 +60,9 @@ typedef struct hm_runtime {
 
     bool                   interrupt_requested;
     uint32_t               compaction_count;
+    uint32_t               last_omitted_msgs;
+    size_t                 last_req_orig_bytes;
+    size_t                 last_req_final_bytes;
 } hm_runtime_t;
 
 typedef enum hm_turn_status {
@@ -70,6 +83,19 @@ void hm_runtime_init(hm_runtime_t *rt,
 void hm_runtime_free(hm_runtime_t *rt);
 
 bool hm_runtime_register_tool(hm_runtime_t *rt, const hm_tool_def_t *def);
+
+/*
+ * Validate the transcript and compute a bounded, non-destructive request plan
+ * fitting within HM_REQUEST_MAX_BYTES (including trailing NUL). Performs zero
+ * heap allocations and never drops system prompts, HM_ROLE_SYSTEM messages,
+ * registered tool schemas, or the active user turn.
+ *
+ * Returns:
+ *   0  -> valid plan written to *plan
+ *  -1  -> malformed runtime/transcript/overflow (fail closed)
+ *  -2  -> cannot safely compact within HM_REQUEST_MAX_BYTES (fail closed)
+ */
+int hm_runtime_plan_request(const hm_runtime_t *rt, hm_request_plan_t *plan);
 
 /*
  * Run one synchronous user turn:

@@ -133,14 +133,75 @@ static void jw_tools(hm_jw_t *w, const hm_runtime_t *rt) {
     hm_jw_lit(w, "]");
 }
 
+static bool is_valid_role(hm_role_t r) {
+    return (r == HM_ROLE_SYSTEM || r == HM_ROLE_USER ||
+            r == HM_ROLE_ASSISTANT || r == HM_ROLE_TOOL);
+}
+
+static bool assistant_declares_call(const hm_msg_t *m, const char *call_id) {
+    if (!m || m->role != HM_ROLE_ASSISTANT || !call_id || !call_id[0]) return false;
+    for (size_t i = 0; i < m->tool_call_count; i++) {
+        const hm_sse_tool_call_t *tc = &m->tool_calls[i];
+        if (tc->active && strcmp(tc->id, call_id) == 0) return true;
+    }
+    return false;
+}
+
+static int find_matching_assistant(const hm_transcript_t *t, size_t tool_idx) {
+    const hm_msg_t *tm = &t->msgs[tool_idx];
+    if (!tm->tool_call_id[0]) return -1;
+    for (size_t i = tool_idx; i > 0; i--) {
+        if (assistant_declares_call(&t->msgs[i - 1], tm->tool_call_id)) {
+            return (int)(i - 1);
+        }
+    }
+    return -1;
+}
+
 /*
- * Serialize the request. With buf == NULL this is an exact sizing pass.
- * Returns the byte length excluding the NUL, or -1 if the buffer is too small
- * (or the size does not fit in int). No content is ever silently truncated.
+ * Validate transcript integrity before sizing or compacting a request.
+ * Rejects corrupted counts, invalid roles, inconsistent pointers/lengths,
+ * and orphaned HM_ROLE_TOOL messages lacking a preceding matching assistant.
  */
-static int build_request_json(const hm_runtime_t *rt, char *buf, size_t cap) {
+static bool validate_transcript(const hm_transcript_t *t) {
+    if (!t || t->count > HM_MAX_MESSAGES) return false;
+    for (size_t i = 0; i < t->count; i++) {
+        const hm_msg_t *m = &t->msgs[i];
+        if (!is_valid_role(m->role)) return false;
+        if (m->content_len > 0 && !m->content) return false;
+        if (m->tool_call_count > HM_MAX_TOOL_CALLS) return false;
+        if (m->tool_call_count > 0 && !m->tool_calls) return false;
+        if (m->role == HM_ROLE_TOOL) {
+            if (find_matching_assistant(t, i) < 0) return false;
+        }
+    }
+    return true;
+}
+
+static size_t format_compaction_notice(char *buf, size_t cap, size_t omitted_count) {
+    int n = snprintf(buf, cap,
+                     "[earlier transcript compacted: %u msgs omitted]",
+                     (unsigned)omitted_count);
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+}
+
+/*
+ * Serialize the request according to `plan`. With buf == NULL this is an exact
+ * sizing pass. When compact_end > 0, rt->system_prompt and all HM_ROLE_SYSTEM
+ * messages in [0, compact_end) are preserved in order, followed by a single
+ * deterministic notice, followed by messages [compact_end, count) unchanged.
+ * Returns the byte length excluding NUL, or -1 on overflow or error.
+ */
+static int build_request_json_plan(const hm_runtime_t *rt,
+                                   const hm_request_plan_t *plan,
+                                   char *buf,
+                                   size_t cap) {
     hm_jw_t w;
     hm_jw_init(&w, buf, cap);
+
+    size_t compact_end = (plan && plan->compacted) ? plan->compact_end : 0;
+    size_t omitted = (plan && plan->compacted) ? plan->omitted_count : 0;
+    if (compact_end > rt->transcript.count) return -1;
 
     hm_jw_lit(&w, "{\"model\":\"");
     hm_jw_esc(&w, rt->model, strlen(rt->model));
@@ -156,7 +217,31 @@ static int build_request_json(const hm_runtime_t *rt, char *buf, size_t cap) {
         jw_msg(&w, &sys);
         first = false;
     }
-    for (size_t i = 0; i < rt->transcript.count; i++) {
+
+    /* Preserve any HM_ROLE_SYSTEM messages that resided inside the compacted prefix */
+    for (size_t i = 0; i < compact_end; i++) {
+        if (rt->transcript.msgs[i].role != HM_ROLE_SYSTEM) continue;
+        if (!first) hm_jw_lit(&w, ",");
+        jw_msg(&w, &rt->transcript.msgs[i]);
+        first = false;
+    }
+
+    /* Emit a single deterministic omission notice when earlier messages are dropped */
+    if (omitted > 0) {
+        char notice[80];
+        size_t nlen = format_compaction_notice(notice, sizeof(notice), omitted);
+        if (nlen == 0) return -1;
+        hm_msg_t note;
+        memset(&note, 0, sizeof(note));
+        note.role = HM_ROLE_SYSTEM;
+        note.content = notice;
+        note.content_len = nlen;
+        if (!first) hm_jw_lit(&w, ",");
+        jw_msg(&w, &note);
+        first = false;
+    }
+
+    for (size_t i = compact_end; i < rt->transcript.count; i++) {
         if (!first) hm_jw_lit(&w, ",");
         jw_msg(&w, &rt->transcript.msgs[i]);
         first = false;
@@ -165,9 +250,113 @@ static int build_request_json(const hm_runtime_t *rt, char *buf, size_t cap) {
     jw_tools(&w, rt);
     hm_jw_lit(&w, "}");
 
-    if (w.len > (size_t)INT_MAX) return -1;
+    if (w.overflow || w.len > (size_t)INT_MAX) return -1;
     if (buf && !hm_jw_finish(&w)) return -1;
     return (int)w.len;
+}
+
+static bool has_orphaned_tool_after(const hm_transcript_t *t, size_t compact_end) {
+    for (size_t i = compact_end; i < t->count; i++) {
+        if (t->msgs[i].role == HM_ROLE_TOOL) {
+            int aidx = find_matching_assistant(t, i);
+            if (aidx < 0 || (size_t)aidx < compact_end) return true;
+        }
+    }
+    return false;
+}
+
+int hm_runtime_plan_request(const hm_runtime_t *rt, hm_request_plan_t *plan) {
+    if (!rt || !plan) return -1;
+    memset(plan, 0, sizeof(*plan));
+    if (rt->tool_count > HM_MAX_TOOLS) return -1;
+    if (!validate_transcript(&rt->transcript)) return -1;
+
+    /* Uncompacted exact sizing pass */
+    int orig = build_request_json_plan(rt, NULL, NULL, 0);
+    if (orig < 0) return -1;
+
+    plan->original_len = (size_t)orig;
+    plan->final_len = (size_t)orig;
+    if ((size_t)orig + 1u <= HM_REQUEST_MAX_BYTES) {
+        plan->valid = true;
+        return 0;
+    }
+
+    /* Protect the active user turn (from the last HM_ROLE_USER through count-1). */
+    size_t count = rt->transcript.count;
+    size_t protect_from = count;
+    for (size_t i = count; i > 0; i--) {
+        if (rt->transcript.msgs[i - 1].role == HM_ROLE_USER) {
+            protect_from = i - 1;
+            break;
+        }
+    }
+
+    /* Advance past oldest atomic conversational turn units until request fits. */
+    size_t cursor = 0;
+    size_t omitted = 0;
+    size_t preserved_sys = 0;
+
+    while (cursor < protect_from) {
+        /* Skip leading pinned HM_ROLE_SYSTEM messages cleanly without counting them dropped. */
+        if (rt->transcript.msgs[cursor].role == HM_ROLE_SYSTEM) {
+            preserved_sys++;
+            cursor++;
+            continue;
+        }
+
+        size_t unit_end = cursor + 1;
+        if (rt->transcript.msgs[cursor].role == HM_ROLE_USER) {
+            /* Drop a full prior user turn (USER + its following non-USER/non-SYSTEM msgs). */
+            while (unit_end < protect_from &&
+                   rt->transcript.msgs[unit_end].role != HM_ROLE_USER) {
+                unit_end++;
+            }
+        } else if (rt->transcript.msgs[cursor].role == HM_ROLE_ASSISTANT &&
+                   rt->transcript.msgs[cursor].tool_call_count > 0) {
+            /* Keep an assistant tool_calls row grouped with its following tool results. */
+            while (unit_end < protect_from &&
+                   rt->transcript.msgs[unit_end].role == HM_ROLE_TOOL) {
+                unit_end++;
+            }
+        }
+
+        size_t unit_omitted = 0;
+        size_t unit_sys = 0;
+        for (size_t k = cursor; k < unit_end; k++) {
+            if (rt->transcript.msgs[k].role == HM_ROLE_SYSTEM) unit_sys++;
+            else unit_omitted++;
+        }
+
+        /* Never split an assistant(tool_calls) away from a tool result past unit_end. */
+        if (has_orphaned_tool_after(&rt->transcript, unit_end)) {
+            return -2;
+        }
+
+        omitted += unit_omitted;
+        preserved_sys += unit_sys;
+        cursor = unit_end;
+
+        hm_request_plan_t cand;
+        memset(&cand, 0, sizeof(cand));
+        cand.compacted = (omitted > 0);
+        cand.compact_end = cursor;
+        cand.omitted_count = omitted;
+        cand.preserved_sys = preserved_sys;
+
+        int need = build_request_json_plan(rt, &cand, NULL, 0);
+        if (need < 0) return -1;
+        if ((size_t)need + 1u <= HM_REQUEST_MAX_BYTES) {
+            cand.valid = true;
+            cand.original_len = (size_t)orig;
+            cand.final_len = (size_t)need;
+            *plan = cand;
+            return 0;
+        }
+    }
+
+    /* Even omitting every compactable historical turn could not fit safely: fail closed. */
+    return -2;
 }
 
 hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
@@ -193,24 +382,48 @@ hm_turn_status_t hm_runtime_run_turn(hm_runtime_t *rt,
         int64_t rough = hm_estimate_tokens_rough(total_chars);
         int64_t pressure = hm_anchor_effective_tokens(&rt->anchor, rt->transcript.count,
                                                       ph, lh, 0, rough);
-        if (hm_compaction_should_trigger(&rt->compaction, pressure)) {
+        bool token_pressure = hm_compaction_should_trigger(&rt->compaction, pressure);
+
+        /* Exact preflight with bounded non-destructive request compaction. */
+        hm_request_plan_t plan;
+        int plan_rc = hm_runtime_plan_request(rt, &plan);
+        if (plan_rc == -2) return HM_TURN_REQUEST_TOO_LARGE;
+        if (plan_rc != 0) return HM_TURN_TRANSPORT_ERR;
+
+        rt->last_req_orig_bytes = plan.original_len;
+        rt->last_req_final_bytes = plan.final_len;
+        rt->last_omitted_msgs = (uint32_t)plan.omitted_count;
+
+        if (token_pressure || plan.compacted) {
             rt->compaction_count++;
             rt->anchor.valid = false;
+            if (plan.compacted && rt->hal->emit_event) {
+                char notice[80];
+                snprintf(notice, sizeof(notice),
+                         "compacted %u earlier messages (%u -> %u B)",
+                         (unsigned)plan.omitted_count,
+                         (unsigned)plan.original_len,
+                         (unsigned)plan.final_len);
+                hm_event_t ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.kind = HM_EVT_NOTICE;
+                ev.text = notice;
+                ev.ok = true;
+                rt->hal->emit_event(rt->hal->ctx, &ev);
+            }
         }
 
-        /* Exact preflight: reject an oversized request before sending anything. */
-        int req_need = build_request_json(rt, NULL, 0);
-        if (req_need < 0) return HM_TURN_TRANSPORT_ERR;
-        if ((size_t)req_need + 1 > HM_REQUEST_MAX_BYTES) return HM_TURN_REQUEST_TOO_LARGE;
+        size_t req_need = plan.final_len;
+        if (req_need + 1u > HM_REQUEST_MAX_BYTES) return HM_TURN_REQUEST_TOO_LARGE;
 
-        char *req_buf = (char *)rt->hal->alloc(rt->hal->ctx, (size_t)req_need + 1);
+        char *req_buf = (char *)rt->hal->alloc(rt->hal->ctx, req_need + 1u);
         hm_sse_parser_t *sse = (hm_sse_parser_t *)rt->hal->alloc(rt->hal->ctx, sizeof(hm_sse_parser_t));
         if (!req_buf || !sse) {
             if (req_buf) rt->hal->free(rt->hal->ctx, req_buf);
             if (sse) rt->hal->free(rt->hal->ctx, sse);
             return HM_TURN_TRANSPORT_ERR;
         }
-        int req_len = build_request_json(rt, req_buf, (size_t)req_need + 1);
+        int req_len = build_request_json_plan(rt, &plan, req_buf, req_need + 1u);
         if (req_len < 0) {
             rt->hal->free(rt->hal->ctx, req_buf);
             rt->hal->free(rt->hal->ctx, sse);

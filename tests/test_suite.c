@@ -11,7 +11,7 @@
 
 /* ---- Deterministic in-memory mock store & transport ---- */
 
-#define MOCK_MAX_RECS 8
+#define MOCK_MAX_RECS 12
 #define MOCK_REC_PAYLOAD 8192
 #define MOCK_REQ_LOG 2
 #define MOCK_REQ_SIZE 8192
@@ -657,10 +657,11 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
         hm_runtime_free(&rt);
     }
 
-    /* ---- Test 9: oversized request is rejected in preflight, nothing sent ---- */
+    /* ---- Test 9: uncompactable oversized request is rejected in preflight, nothing sent ---- */
     {
-        static char fat_content[4200];
-        memset(fat_content, 'z', sizeof(fat_content));
+        static char fat_content[4150];
+        memset(fat_content, 'z', sizeof(fat_content) - 1);
+        fat_content[sizeof(fat_content) - 1] = '\0';
 
         mock_env_t env;
         memset(&env, 0, sizeof(env));
@@ -672,15 +673,15 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
         init_hal(&hal, &env);
         hm_runtime_t rt;
         hm_runtime_init(&rt, &hal, "sess9", "openrouter/test", "");
-        hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, fat_content, NULL, NULL, NULL, 0);
-        hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_ASSISTANT, fat_content, NULL, NULL, NULL, 0);
+        /* Preserved system instructions + active user message together exceed 8 KiB. */
+        hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_SYSTEM, fat_content, NULL, NULL, NULL, 0);
 
         char final_buf[64];
-        hm_turn_status_t st = hm_runtime_run_turn(&rt, "short prompt", final_buf, sizeof(final_buf));
+        hm_turn_status_t st = hm_runtime_run_turn(&rt, fat_content, final_buf, sizeof(final_buf));
 
         record_check(out, st == HM_TURN_REQUEST_TOO_LARGE, "t9_overflow_status");
         record_check(out, env.transport_calls == 0, "t9_no_transport_on_overflow");
-        record_check(out, rt.transcript.count == 3 &&
+        record_check(out, rt.transcript.count == 2 &&
                           rt.transcript.msgs[rt.transcript.count - 1].role == HM_ROLE_USER,
                      "t9_no_assistant_row_on_overflow");
         record_check(out, rt.usage.grand_total == 0, "t9_no_usage_on_overflow");
@@ -850,6 +851,349 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
             rc = hm_sse_feed(&sp, chunk, strlen(chunk));
             record_check(out, rc == -1 && sp.has_error && sp.content_len == 0,
                          "t13_sse_malformed_content_fails");
+        }
+    }
+
+    /* ---- Test 14: Bounded transcript compaction ---- */
+    {
+        static char big_a[4201];
+        static char big_b[3901];
+        static char huge_user[8201];
+        static char quote_user[4201];
+        static char exact_buf[8192];
+        static const char *sse_ok =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5,\"total_tokens\":55}}\n\n"
+            "data: [DONE]\n\n";
+
+        memset(big_a, 'a', sizeof(big_a) - 1);
+        big_a[sizeof(big_a) - 1] = '\0';
+        memset(big_b, 'b', sizeof(big_b) - 1);
+        big_b[sizeof(big_b) - 1] = '\0';
+        memset(huge_user, 'h', sizeof(huge_user) - 1);
+        huge_user[sizeof(huge_user) - 1] = '\0';
+        memset(quote_user, '"', sizeof(quote_user) - 1);
+        quote_user[sizeof(quote_user) - 1] = '\0';
+
+        /* 14a: Exact boundary (8191 B payload = no-op; 8192 B payload = compacted) */
+        {
+            mock_env_t env;
+            memset(&env, 0, sizeof(env));
+            env.plat_ctx = plat_ctx;
+            env.now_us = now_us; env.alloc_fn = alloc_fn;
+            env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+
+            hm_hal_t hal;
+            init_hal(&hal, &env);
+            hm_runtime_t rt;
+            hm_runtime_init(&rt, &hal, "c14_bnd", "openrouter/test", "SYS_BOUND");
+
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER,
+                                "older historical user question exceeding notice size", NULL, NULL, NULL, 0);
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_ASSISTANT,
+                                "older historical assistant answer exceeding notice size", NULL, NULL, NULL, 0);
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, "x", NULL, NULL, NULL, 0);
+
+            hm_request_plan_t p0;
+            int rc0 = hm_runtime_plan_request(&rt, &p0);
+            size_t base_len = p0.original_len;
+            size_t target_len = 1u + (HM_REQUEST_MAX_BYTES - 1u - base_len);
+            memset(exact_buf, 'e', target_len);
+            exact_buf[target_len] = '\0';
+
+            /* Swap last msg content to hit exact 8191 B wire size (freeing prior "x"). */
+            free_fn(plat_ctx, rt.transcript.msgs[2].content);
+            rt.transcript.msgs[2].content = exact_buf;
+            rt.transcript.msgs[2].content_len = target_len;
+            int allocs_before = env.alloc_calls;
+            hm_request_plan_t p_exact;
+            int rc_exact = hm_runtime_plan_request(&rt, &p_exact);
+            int allocs_after = env.alloc_calls;
+
+            record_check(out, rc0 == 0 && rc_exact == 0 &&
+                              !p_exact.compacted &&
+                              p_exact.final_len == HM_REQUEST_MAX_BYTES - 1u &&
+                              p_exact.omitted_count == 0,
+                         "t14_exact_limit_no_compaction");
+            record_check(out, allocs_after == allocs_before,
+                         "t14_plan_zero_allocs");
+
+            /* +1 byte triggers compaction */
+            exact_buf[target_len] = 'e';
+            exact_buf[target_len + 1] = '\0';
+            rt.transcript.msgs[2].content_len = target_len + 1u;
+            hm_request_plan_t p_over;
+            int rc_over = hm_runtime_plan_request(&rt, &p_over);
+            record_check(out, rc_over == 0 && p_over.compacted &&
+                              p_over.original_len == HM_REQUEST_MAX_BYTES &&
+                              p_over.final_len + 1u <= HM_REQUEST_MAX_BYTES &&
+                              p_over.omitted_count == 2,
+                         "t14_limit_plus_one_compacts");
+
+            /* Idempotency: re-planning identical state produces identical plan */
+            hm_request_plan_t p_over2;
+            int rc_over2 = hm_runtime_plan_request(&rt, &p_over2);
+            record_check(out, rc_over2 == 0 &&
+                              p_over2.compact_end == p_over.compact_end &&
+                              p_over2.omitted_count == p_over.omitted_count &&
+                              p_over2.final_len == p_over.final_len,
+                         "t14_plan_idempotent");
+
+            /* Detach stack-owned test buffer before freeing transcript */
+            rt.transcript.msgs[2].content = NULL;
+            rt.transcript.msgs[2].content_len = 0;
+            hm_runtime_free(&rt);
+        }
+
+        /* 14b: Preserve system prompt, mid-transcript auth HM_ROLE_SYSTEM, tools,
+         * and atomic tool_calls/tool unit handling */
+        {
+            mock_env_t env;
+            memset(&env, 0, sizeof(env));
+            env.plat_ctx = plat_ctx;
+            env.now_us = now_us; env.alloc_fn = alloc_fn;
+            env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+            env.sse_scripts[0] = sse_ok;
+
+            hm_hal_t hal;
+            init_hal(&hal, &env);
+            hm_runtime_t rt;
+            hm_runtime_init(&rt, &hal, "c14_sys", "openrouter/test", "PRIMARY_SYS_RULE");
+            hm_tool_def_t td = { "echo", "echo tool", "{\"type\":\"object\"}", mock_echo_tool, &env, false, true };
+            hm_runtime_register_tool(&rt, &td);
+
+            hm_sse_tool_call_t tc;
+            memset(&tc, 0, sizeof(tc));
+            tc.active = true;
+            tc.index = 0;
+            snprintf(tc.id, sizeof(tc.id), "call_hist_1");
+            snprintf(tc.name, sizeof(tc.name), "echo");
+            snprintf(tc.arguments, sizeof(tc.arguments), "{\"v\":1}");
+            tc.args_len = strlen(tc.arguments);
+
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, big_a, NULL, NULL, NULL, 0);
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_SYSTEM, "AUTH_POLICY_PINNED", NULL, NULL, NULL, 0);
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_ASSISTANT, "", NULL, NULL, &tc, 1);
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_TOOL, big_b, "call_hist_1", "echo", NULL, 0);
+
+            /* Response without usage must leave the invalidated anchor cleared. */
+            static const char *sse_no_usage =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n";
+            env.sse_scripts[0] = sse_no_usage;
+            /* Pretend a valid usage anchor existed before compaction */
+            rt.anchor.valid = true;
+            char final_buf[64];
+            hm_turn_status_t st = hm_runtime_run_turn(&rt, "short current", final_buf, sizeof(final_buf));
+            const char *wire = env.req_log[0];
+
+            record_check(out, st == HM_TURN_OK && env.transport_calls == 1,
+                         "t14_compact_turn_succeeds");
+            record_check(out, rt.last_req_orig_bytes > HM_REQUEST_MAX_BYTES - 1u &&
+                              rt.last_req_final_bytes + 1u <= HM_REQUEST_MAX_BYTES &&
+                              rt.last_req_final_bytes < rt.last_req_orig_bytes,
+                         "t14_request_size_reduced");
+            record_check(out, strstr(wire, "PRIMARY_SYS_RULE") != NULL &&
+                              strstr(wire, "AUTH_POLICY_PINNED") != NULL &&
+                              strstr(wire, "\"tools\":[") != NULL &&
+                              strstr(wire, "short current") != NULL,
+                         "t14_preserves_system_auth_tools_current");
+            record_check(out, strstr(wire, "call_hist_1") == NULL &&
+                              strstr(wire, "[earlier transcript compacted: 3 msgs omitted]") != NULL,
+                         "t14_drops_historical_tool_unit_atomically");
+            record_check(out, !rt.anchor.valid && rt.compaction_count >= 1,
+                         "t14_invalidates_anchor_and_counts");
+            /* Non-destructive: all original rows + user + assistant remain in memory/store */
+            record_check(out, rt.transcript.count == 6,
+                         "t14_non_destructive_transcript");
+            hm_runtime_free(&rt);
+        }
+
+        /* 14c: Repeated compaction across multiple turns stays bounded with no marker stacking */
+        {
+            mock_env_t env;
+            memset(&env, 0, sizeof(env));
+            env.plat_ctx = plat_ctx;
+            env.now_us = now_us; env.alloc_fn = alloc_fn;
+            env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+            env.sse_scripts[0] = sse_ok;
+            env.sse_scripts[1] = sse_ok;
+
+            hm_hal_t hal;
+            init_hal(&hal, &env);
+            hm_runtime_t rt;
+            hm_runtime_init(&rt, &hal, "c14_rep", "openrouter/test", "SYS_REPEAT");
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, big_a, NULL, NULL, NULL, 0);
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_ASSISTANT, big_b, NULL, NULL, NULL, 0);
+
+            char final_buf[64];
+            hm_turn_status_t st1 = hm_runtime_run_turn(&rt, "turn 2", final_buf, sizeof(final_buf));
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, big_b, NULL, NULL, NULL, 0);
+            hm_turn_status_t st2 = hm_runtime_run_turn(&rt, "turn 3", final_buf, sizeof(final_buf));
+
+            const char *m1 = strstr(env.req_log[1], "[earlier transcript compacted:");
+            const char *m2 = m1 ? strstr(m1 + 1, "[earlier transcript compacted:") : NULL;
+            record_check(out, st1 == HM_TURN_OK && st2 == HM_TURN_OK &&
+                              env.req_log_len[0] + 1u <= HM_REQUEST_MAX_BYTES &&
+                              env.req_log_len[1] + 1u <= HM_REQUEST_MAX_BYTES &&
+                              m1 != NULL && m2 == NULL,
+                         "t14_repeated_compaction_no_stacking");
+            hm_runtime_free(&rt);
+        }
+
+        /* 14d: Fail-closed when safe compaction is impossible */
+        {
+            mock_env_t env;
+            memset(&env, 0, sizeof(env));
+            env.plat_ctx = plat_ctx;
+            env.now_us = now_us; env.alloc_fn = alloc_fn;
+            env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+
+            hm_hal_t hal;
+            init_hal(&hal, &env);
+            hm_runtime_t rt;
+            hm_runtime_init(&rt, &hal, "c14_fail", "openrouter/test", "SYS");
+
+            /* Oversized active user message */
+            rt.transcript.count = 1;
+            rt.transcript.msgs[0].role = HM_ROLE_USER;
+            rt.transcript.msgs[0].content = huge_user;
+            rt.transcript.msgs[0].content_len = strlen(huge_user);
+            hm_request_plan_t pf;
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -2,
+                         "t14_fail_closed_oversized_user");
+
+            /* Escaping expansion overflow (4200 '"' -> 8400 escaped bytes) */
+            rt.transcript.msgs[0].content = quote_user;
+            rt.transcript.msgs[0].content_len = strlen(quote_user);
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -2,
+                         "t14_fail_closed_escape_expansion");
+
+            /* Oversized preserved system message */
+            rt.transcript.msgs[0].role = HM_ROLE_SYSTEM;
+            rt.transcript.msgs[0].content = huge_user;
+            rt.transcript.msgs[0].content_len = strlen(huge_user);
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -2,
+                         "t14_fail_closed_oversized_system");
+
+            rt.transcript.msgs[0].content = NULL;
+            rt.transcript.msgs[0].content_len = 0;
+            rt.transcript.count = 0;
+            hm_runtime_free(&rt);
+        }
+
+        /* 14e: Malformed transcript inputs fail closed */
+        {
+            hm_runtime_t rt;
+            hm_request_plan_t pf;
+            hm_runtime_init(&rt, NULL, "c14_bad", "openrouter/test", "");
+
+            record_check(out, hm_runtime_plan_request(NULL, &pf) == -1 &&
+                              hm_runtime_plan_request(&rt, NULL) == -1,
+                         "t14_malformed_null_args");
+
+            rt.transcript.count = HM_MAX_MESSAGES + 1u;
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -1,
+                         "t14_malformed_count_overflow");
+
+            rt.transcript.count = 1;
+            rt.transcript.msgs[0].role = HM_ROLE_USER;
+            rt.transcript.msgs[0].content = NULL;
+            rt.transcript.msgs[0].content_len = 10;
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -1,
+                         "t14_malformed_null_content");
+
+            rt.transcript.msgs[0].content_len = 0;
+            rt.transcript.msgs[0].role = (hm_role_t)99;
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -1,
+                         "t14_malformed_bad_role");
+
+            rt.transcript.msgs[0].role = HM_ROLE_ASSISTANT;
+            rt.transcript.msgs[0].tool_call_count = 1;
+            rt.transcript.msgs[0].tool_calls = NULL;
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -1,
+                         "t14_malformed_null_tool_calls");
+
+            rt.transcript.msgs[0].tool_call_count = HM_MAX_TOOL_CALLS + 1u;
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -1,
+                         "t14_malformed_too_many_tool_calls");
+
+            rt.transcript.msgs[0].tool_call_count = 0;
+            rt.transcript.msgs[0].role = HM_ROLE_TOOL;
+            snprintf(rt.transcript.msgs[0].tool_call_id, HM_TOOL_ID_MAX, "orphan_call");
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -1,
+                         "t14_malformed_orphan_tool");
+
+            /* Interleaved USER between ASSISTANT(tool_calls) and TOOL must not split pair */
+            hm_sse_tool_call_t tc;
+            memset(&tc, 0, sizeof(tc));
+            tc.active = true;
+            snprintf(tc.id, sizeof(tc.id), "call_split");
+            snprintf(tc.name, sizeof(tc.name), "echo");
+            rt.transcript.count = 3;
+            memset(rt.transcript.msgs, 0, 3 * sizeof(hm_msg_t));
+            rt.transcript.msgs[0].role = HM_ROLE_ASSISTANT;
+            rt.transcript.msgs[0].content = big_a;
+            rt.transcript.msgs[0].content_len = strlen(big_a);
+            rt.transcript.msgs[0].tool_calls = &tc;
+            rt.transcript.msgs[0].tool_call_count = 1;
+            rt.transcript.msgs[1].role = HM_ROLE_USER;
+            rt.transcript.msgs[1].content = big_b;
+            rt.transcript.msgs[1].content_len = strlen(big_b);
+            rt.transcript.msgs[2].role = HM_ROLE_TOOL;
+            snprintf(rt.transcript.msgs[2].tool_call_id, HM_TOOL_ID_MAX, "call_split");
+            rt.transcript.msgs[2].content = "res";
+            rt.transcript.msgs[2].content_len = 3;
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -2,
+                         "t14_fail_closed_interleaved_tool_split");
+        }
+
+        /* 14f: Recovery + subsequent compacted turn preserves full store history */
+        {
+            mock_env_t env;
+            memset(&env, 0, sizeof(env));
+            env.plat_ctx = plat_ctx;
+            env.now_us = now_us; env.alloc_fn = alloc_fn;
+            env.free_fn = free_fn; env.mem_stats_fn = mem_stats_fn;
+            env.sse_scripts[0] = sse_ok;
+
+            hm_hal_t hal;
+            init_hal(&hal, &env);
+            hm_runtime_t rt1;
+            hm_runtime_init(&rt1, &hal, "c14_rec", "openrouter/test", "SYS_REC");
+
+            hm_sse_tool_call_t tc;
+            memset(&tc, 0, sizeof(tc));
+            tc.active = true;
+            snprintf(tc.id, sizeof(tc.id), "call_rec_1");
+            snprintf(tc.name, sizeof(tc.name), "echo");
+            snprintf(tc.arguments, sizeof(tc.arguments), "{}");
+            tc.args_len = 2;
+
+            hm_store_append_msg(&rt1.transcript, &hal, HM_ROLE_USER, big_a, NULL, NULL, NULL, 0);
+            hm_store_append_msg(&rt1.transcript, &hal, HM_ROLE_ASSISTANT, big_b, NULL, NULL, NULL, 0);
+            hm_store_append_msg(&rt1.transcript, &hal, HM_ROLE_USER, "run tool", NULL, NULL, NULL, 0);
+            hm_store_append_msg(&rt1.transcript, &hal, HM_ROLE_ASSISTANT, "", NULL, NULL, &tc, 1);
+            hm_runtime_free(&rt1);
+
+            /* Simulate reboot & recover from durable store */
+            hm_runtime_t rt2;
+            hm_runtime_init(&rt2, &hal, "c14_rec", "openrouter/test", "SYS_REC");
+            hm_recovery_report_t rep;
+            int rrc = hm_store_recover(&rt2.transcript, &hal, &rep);
+            char final_buf[64];
+            hm_turn_status_t st = hm_runtime_run_turn(&rt2, "continue", final_buf, sizeof(final_buf));
+
+            record_check(out, rrc == 0 && rep.had_interrupted_turn &&
+                              rep.missing_tool_results == 1 &&
+                              st == HM_TURN_OK &&
+                              env.req_log_len[0] + 1u <= HM_REQUEST_MAX_BYTES &&
+                              strstr(env.req_log[0], "SYS_REC") != NULL &&
+                              strstr(env.req_log[0], "call_rec_1") != NULL &&
+                              strstr(env.req_log[0], "interrupted") != NULL &&
+                              rt2.transcript.count == 7,
+                         "t14_recovery_then_compact_preserves_interrupted_turn");
+            hm_runtime_free(&rt2);
         }
     }
 

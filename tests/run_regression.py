@@ -890,7 +890,7 @@ powerpc-eabi-size build/hm_entropy_wii.elf
             ("entropy_m3_seeded", "entropy_m3_host", "entropy_m3_wii"),
             ("entropy_m4_missing_seed", "entropy_m4_host", "entropy_m4_wii"),
         ]
-        expected = {"phase0": ("136", "0x26311146a6390ec8"),
+        expected = {"phase0": ("159", "0x03cef8f00161e6a7"),
                     "phase1a_r1": ("10", "0x5a8f8aeda900986d"),
                     "phase1a_r2": ("5", "0x3d243249fe41cb45"),
                     "entropy_m3_seeded": ("4", "0xbf71cf7bbd635641"),
