@@ -140,16 +140,18 @@ static bool is_valid_role(hm_role_t r) {
 
 static bool assistant_declares_call(const hm_msg_t *m, const char *call_id) {
     if (!m || m->role != HM_ROLE_ASSISTANT || !call_id || !call_id[0]) return false;
+    if (memchr(call_id, '\0', HM_TOOL_ID_MAX) == NULL) return false;
     for (size_t i = 0; i < m->tool_call_count; i++) {
         const hm_sse_tool_call_t *tc = &m->tool_calls[i];
-        if (tc->active && strcmp(tc->id, call_id) == 0) return true;
+        if (!tc->active || memchr(tc->id, '\0', HM_TOOL_ID_MAX) == NULL) continue;
+        if (strcmp(tc->id, call_id) == 0) return true;
     }
     return false;
 }
 
 static int find_matching_assistant(const hm_transcript_t *t, size_t tool_idx) {
     const hm_msg_t *tm = &t->msgs[tool_idx];
-    if (!tm->tool_call_id[0]) return -1;
+    if (!tm->tool_call_id[0] || memchr(tm->tool_call_id, '\0', HM_TOOL_ID_MAX) == NULL) return -1;
     for (size_t i = tool_idx; i > 0; i--) {
         if (assistant_declares_call(&t->msgs[i - 1], tm->tool_call_id)) {
             return (int)(i - 1);

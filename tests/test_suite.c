@@ -1124,6 +1124,10 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
             record_check(out, hm_runtime_plan_request(&rt, &pf) == -1,
                          "t14_malformed_orphan_tool");
 
+            memset(rt.transcript.msgs[0].tool_call_id, 'A', HM_TOOL_ID_MAX);
+            record_check(out, hm_runtime_plan_request(&rt, &pf) == -1,
+                         "t14_malformed_unterminated_call_id");
+
             /* Interleaved USER between ASSISTANT(tool_calls) and TOOL must not split pair */
             hm_sse_tool_call_t tc;
             memset(&tc, 0, sizeof(tc));
