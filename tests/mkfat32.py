@@ -25,15 +25,16 @@ def write_fat32_image(out_path, size_mib=64, volume_label="WIISD", volume_id=0x4
     fsinfo_sec = 1
     backup_boot_sec = 6
 
-    # Solve fatsz iteratively so data clusters fit cleanly.
-    fatsz = 0
-    for _ in range(8):
+    # Choose the smallest FAT large enough for all data clusters. Fixed-point
+    # iteration can oscillate between adjacent sizes, so stop at the first fit.
+    fatsz = 1
+    while True:
         data_sectors = total_sectors - rsvd - nfats * fatsz
         total_clusters = data_sectors // spc
         needed = ((total_clusters + 2) * 4 + bps - 1) // bps
-        if needed == fatsz:
+        if fatsz >= needed:
             break
-        fatsz = needed
+        fatsz += 1
 
     data_sectors = total_sectors - rsvd - nfats * fatsz
     total_clusters = data_sectors // spc
