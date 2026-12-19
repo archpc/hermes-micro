@@ -1478,6 +1478,71 @@ void hm_run_phase0_suite(uint64_t (*now_us)(void *ctx),
             hm_transcript_hashes(&th, &ph, &lh, &tc_chars);
             record_check(out, ph != 0 && lh != 0 && tc_chars == 0,
                          "t15_hashes_bounded_unterminated_id");
+
+            /* Producer marks recovered interrupted turn with HM_RETAIN_STATE, pinning pair */
+            base_env.rec_count = 0;
+            base_env.fail_append_on_call = 0;
+            base_env.append_calls = 0;
+            hm_transcript_t ti;
+            hm_transcript_init(&ti, "c15_int");
+            memset(&tc, 0, sizeof(tc));
+            tc.active = true;
+            snprintf(tc.id, sizeof(tc.id), "call_int_state");
+            snprintf(tc.name, sizeof(tc.name), "echo");
+            snprintf(tc.arguments, sizeof(tc.arguments), "{}");
+            tc.args_len = 2;
+            hm_store_append_msg(&ti, &hal, HM_ROLE_USER, "go", NULL, NULL, NULL, 0);
+            hm_store_append_msg(&ti, &hal, HM_ROLE_ASSISTANT, r_big, NULL, NULL, &tc, 1);
+            hm_transcript_free(&ti, &hal);
+
+            hm_runtime_init(&rt, &hal, "c15_int", "openrouter/test", "SYS");
+            int rrc_int = hm_store_recover(&rt.transcript, &hal, &rr);
+            hm_store_append_msg(&rt.transcript, &hal, HM_ROLE_USER, r_big, NULL, NULL, NULL, 0);
+            record_check(out, rrc_int == 0 && rt.transcript.count == 4 &&
+                              (rt.transcript.msgs[2].retain_flags & HM_RETAIN_STATE) != 0 &&
+                              hm_msg_is_retained(&rt.transcript, 1) &&
+                              hm_runtime_plan_request(&rt, &plan) == -2,
+                         "t15_recovery_marks_interrupted_state");
+            hm_runtime_free(&rt);
+
+            /* Mid-stream replay failure rolls back earlier valid record atomically */
+            base_env.rec_count = 2;
+            snprintf(g_recs[0].session_id, sizeof(g_recs[0].session_id), "c15_mid");
+            snprintf(g_recs[0].uid, sizeof(g_recs[0].uid), "u-1");
+            g_recs[0].kind = HM_REC_MESSAGE;
+            const char *ok_json = "{\"role\":\"user\",\"content\":\"valid first\"}";
+            snprintf(g_recs[0].payload, sizeof(g_recs[0].payload), "%s", ok_json);
+            g_recs[0].payload_len = strlen(ok_json);
+
+            snprintf(g_recs[1].session_id, sizeof(g_recs[1].session_id), "c15_mid");
+            snprintf(g_recs[1].uid, sizeof(g_recs[1].uid), "u-2");
+            g_recs[1].kind = HM_REC_MESSAGE;
+            snprintf(g_recs[1].payload, sizeof(g_recs[1].payload), "%s", bad_json);
+            g_recs[1].payload_len = strlen(bad_json);
+
+            hm_transcript_init(&tr, "c15_mid");
+            record_check(out, hm_store_recover(&tr, &hal, &rr) != 0 &&
+                              tr.count == 0 && tr.next_seq == 1 &&
+                              rr.replayed_records == 0,
+                         "t15_recovery_midstream_failure_atomic");
+
+            /* Synthetic-append failure during recovery rolls back replayed rows atomically */
+            base_env.rec_count = 0;
+            base_env.fail_append_on_call = 0;
+            base_env.append_calls = 0;
+            hm_transcript_init(&ti, "c15_appfail");
+            hm_store_append_msg(&ti, &hal, HM_ROLE_USER, "go", NULL, NULL, NULL, 0);
+            hm_store_append_msg(&ti, &hal, HM_ROLE_ASSISTANT, "", NULL, NULL, &tc, 1);
+            hm_transcript_free(&ti, &hal);
+
+            base_env.append_calls = 0;
+            base_env.fail_append_on_call = 1;
+            hm_transcript_init(&tr, "c15_appfail");
+            record_check(out, hm_store_recover(&tr, &hal, &rr) != 0 &&
+                              tr.count == 0 && tr.next_seq == 1 &&
+                              !rr.had_interrupted_turn,
+                         "t15_recovery_append_failure_atomic");
+            base_env.fail_append_on_call = 0;
         }
     }
 

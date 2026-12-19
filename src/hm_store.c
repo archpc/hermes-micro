@@ -114,25 +114,6 @@ static int find_assistant_for_tool_slot(const hm_transcript_t *t, size_t tool_id
     return -1;
 }
 
-bool hm_msg_is_retained(const hm_transcript_t *t, size_t idx) {
-    if (!t || idx >= t->count) return true;
-    const hm_msg_t *m = &t->msgs[idx];
-    if (m->role == HM_ROLE_SYSTEM) return true;
-    if ((m->retain_flags & (HM_RETAIN_SYSTEM | HM_RETAIN_STATE | HM_RETAIN_AUTH)) != 0) return true;
-    if (msg_has_unresolved_call(t, idx)) return true;
-    if (m->role == HM_ROLE_TOOL) {
-        int aidx = find_assistant_for_tool_slot(t, idx);
-        if (aidx >= 0) {
-            const hm_msg_t *am = &t->msgs[aidx];
-            if (am->role == HM_ROLE_SYSTEM ||
-                (am->retain_flags & (HM_RETAIN_SYSTEM | HM_RETAIN_STATE | HM_RETAIN_AUTH)) != 0) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 static bool tool_belongs_to_assistant(const hm_msg_t *am, const hm_msg_t *tm) {
     if (tm->role != HM_ROLE_TOOL || !cstr_bounded(tm->tool_call_id, HM_TOOL_ID_MAX) ||
         !tm->tool_call_id[0]) {
@@ -143,6 +124,35 @@ static bool tool_belongs_to_assistant(const hm_msg_t *am, const hm_msg_t *tm) {
         if (tc->active && cstr_bounded(tc->id, HM_TOOL_ID_MAX) &&
             strcmp(tc->id, tm->tool_call_id) == 0) {
             return true;
+        }
+    }
+    return false;
+}
+
+bool hm_msg_is_retained(const hm_transcript_t *t, size_t idx) {
+    if (!t || idx >= t->count) return true;
+    const hm_msg_t *m = &t->msgs[idx];
+    if (m->role == HM_ROLE_SYSTEM) return true;
+    if ((m->retain_flags & (HM_RETAIN_SYSTEM | HM_RETAIN_STATE | HM_RETAIN_AUTH)) != 0) return true;
+    if (msg_has_unresolved_call(t, idx)) return true;
+    if (m->role == HM_ROLE_ASSISTANT && m->tool_call_count > 0 && m->tool_calls &&
+        m->tool_call_count <= HM_MAX_TOOL_CALLS) {
+        for (size_t k = idx + 1; k < t->count; k++) {
+            const hm_msg_t *tm = &t->msgs[k];
+            if ((tm->retain_flags & (HM_RETAIN_SYSTEM | HM_RETAIN_STATE | HM_RETAIN_AUTH)) != 0 &&
+                tool_belongs_to_assistant(m, tm)) {
+                return true;
+            }
+        }
+    }
+    if (m->role == HM_ROLE_TOOL) {
+        int aidx = find_assistant_for_tool_slot(t, idx);
+        if (aidx >= 0) {
+            const hm_msg_t *am = &t->msgs[aidx];
+            if (am->role == HM_ROLE_SYSTEM ||
+                (am->retain_flags & (HM_RETAIN_SYSTEM | HM_RETAIN_STATE | HM_RETAIN_AUTH)) != 0) {
+                return true;
+            }
         }
     }
     return false;
@@ -522,7 +532,13 @@ int hm_store_recover(hm_transcript_t *t,
 
     replay_ctx_t rctx = { t, hal, 0 };
     int rc = hal->store_replay(hal->ctx, t->session_id, on_replay_record, &rctx);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        /* Fail atomically: discard any partially replayed records on error. */
+        hm_transcript_free(t, hal);
+        t->next_seq = 1;
+        if (report) memset(report, 0, sizeof(*report));
+        return rc;
+    }
     if (report) report->replayed_records = rctx.replayed;
 
     /* Detect persisted assistant tool_calls lacking matching tool result rows */
@@ -544,12 +560,18 @@ int hm_store_recover(hm_transcript_t *t,
                         }
                         report->missing_tool_results++;
                     }
-                    /* Preserve aborted run: record synthetic interrupted tool result */
+                    /* Preserve aborted run as essential state (HM_RETAIN_STATE). */
+                    uint8_t syn_flags = (uint8_t)(t->msgs[i].retain_flags | HM_RETAIN_STATE);
                     int arc = hm_store_append_msg_ex(
                         t, hal, HM_ROLE_TOOL,
                         "{\"status\":\"interrupted\",\"error\":\"recovered aborted turn\"}",
-                        cid, cname, NULL, 0, t->msgs[i].retain_flags);
-                    if (arc != 0) return arc;
+                        cid, cname, NULL, 0, syn_flags);
+                    if (arc != 0) {
+                        hm_transcript_free(t, hal);
+                        t->next_seq = 1;
+                        if (report) memset(report, 0, sizeof(*report));
+                        return arc;
+                    }
                     progress = true;
                     break;
                 }
